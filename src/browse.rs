@@ -2161,7 +2161,7 @@ fn footer_download_button(ui: &mut Ui, id: Id) -> bool {
     let font = theme::regular(CARD_FOOTER_FONT_SIZE);
     let galley = ui
         .painter()
-        .layout_no_wrap("下载".to_owned(), font, Color32::BLACK);
+        .layout_no_wrap("下载".to_owned(), font, Color32::WHITE);
     let width = (galley.size().x + 11.0).max(34.0);
     let (rect, _) = ui.allocate_exact_size(vec2(width, 22.0), Sense::hover());
     let response = ui
@@ -2773,6 +2773,22 @@ mod tests {
         }
     }
 
+    fn collect_text_colors(shape: &egui::Shape, needle: &str, colors: &mut Vec<Color32>) {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == needle => {
+                if let Some(section) = text.galley.job.sections.first() {
+                    colors.push(section.format.color);
+                }
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text_colors(shape, needle, colors);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn assert_close(actual: f32, expected: f32) {
         assert!(
             (actual - expected).abs() < 1e-5,
@@ -3189,6 +3205,21 @@ mod tests {
             opened,
             ["https://www.nexusmods.com/stardewvalley/mods/1000?tab=files"]
         );
+    }
+
+    #[test]
+    fn download_button_text_uses_white_on_the_accent_fill() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut state = loaded_state(18, 15);
+        let output = run_browse_output(&ctx, &mut state, Some("test-key"), Vec::new(), 0.0);
+        let mut colors = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_colors(&clipped.shape, "下载", &mut colors);
+        }
+        output.drop_without_applying_deltas();
+        assert!(!colors.is_empty());
+        assert!(colors.iter().all(|color| *color == Color32::WHITE));
     }
 
     #[test]

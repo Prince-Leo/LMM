@@ -1,4 +1,8 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc::TryRecvError,
+    time::{Duration, Instant},
+};
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Key, Label, Layout, Margin,
@@ -7,7 +11,10 @@ use eframe::egui::{
 };
 
 use crate::icons::{self, NavIcon};
-use crate::{stardew, theme};
+use crate::{
+    installer::{self, InstallerEvent, InstallerOutcome, InstallerProgress},
+    stardew, theme,
+};
 
 const PATH_INPUT_ID: &str = "settings_path_input";
 const SAVE_BUTTON_ID: &str = "settings_save_button";
@@ -193,6 +200,82 @@ enum ButtonKind {
     Secondary,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallerPurpose {
+    Install,
+    Uninstall,
+}
+
+impl InstallerPurpose {
+    fn completion_message(self, version: &str) -> String {
+        match self {
+            Self::Install => {
+                format!("已启动 SMAPI {version} 安装程序，请在窗口中选择安装选项。")
+            }
+            Self::Uninstall => {
+                format!("已启动 SMAPI {version} 安装程序，请在窗口中选择卸载选项。")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SmapiAction {
+    None,
+    Install,
+    Uninstall,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SmapiFeedback {
+    text: String,
+    color: Color32,
+}
+
+struct InstallerTask {
+    purpose: InstallerPurpose,
+    receiver: std::sync::mpsc::Receiver<InstallerEvent>,
+    progress: Option<InstallerProgress>,
+}
+
+impl InstallerTask {
+    fn caption(&self) -> String {
+        match &self.progress {
+            None | Some(InstallerProgress::Resolving) => "正在获取 SMAPI 最新版本…".to_owned(),
+            Some(InstallerProgress::Downloading {
+                version,
+                received,
+                total,
+            }) => {
+                let megabytes = *received as f64 / (1024.0 * 1024.0);
+                match total {
+                    Some(total) if *total > 0 => {
+                        let percent = ((*received as f64 / *total as f64) * 100.0)
+                            .clamp(0.0, 100.0)
+                            .round();
+                        format!("正在下载 SMAPI {version}（{percent:.0}%，{megabytes:.1} MB）…")
+                    }
+                    _ => format!("正在下载 SMAPI {version}（{megabytes:.1} MB）…"),
+                }
+            }
+            Some(InstallerProgress::Extracting { .. }) => "正在解压 SMAPI 安装包…".to_owned(),
+            Some(InstallerProgress::Launching { .. }) => "正在启动 SMAPI 安装程序…".to_owned(),
+        }
+    }
+
+    fn fraction(&self) -> f32 {
+        match &self.progress {
+            Some(InstallerProgress::Downloading {
+                received,
+                total: Some(total),
+                ..
+            }) if *total > 0 => (*received as f32 / *total as f32).clamp(0.0, 1.0),
+            Some(InstallerProgress::Extracting { .. } | InstallerProgress::Launching { .. }) => 1.0,
+            _ => 0.04,
+        }
+    }
+}
+
 pub struct LmmApp {
     current: Page,
     path_input: String,
@@ -202,6 +285,10 @@ pub struct LmmApp {
     notice: Option<SettingsNotice>,
     config_file: Option<PathBuf>,
     smapi: Option<stardew::SmapiInstallation>,
+    installer: Option<InstallerTask>,
+    smapi_feedback: Option<SmapiFeedback>,
+    smapi_watch_from: Option<bool>,
+    next_smapi_scan: Option<Instant>,
 }
 
 impl Default for LmmApp {
@@ -213,6 +300,7 @@ impl Default for LmmApp {
 impl LmmApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::configure(&cc.egui_ctx);
+        installer::cleanup_stale_installer_dirs();
         let config_file = stardew::config_file_path();
         let manual_path = config_file
             .as_deref()
@@ -244,6 +332,10 @@ impl LmmApp {
             notice: None,
             config_file,
             smapi: None,
+            installer: None,
+            smapi_feedback: None,
+            smapi_watch_from: None,
+            next_smapi_scan: None,
         };
         app.refresh_smapi();
         app
@@ -277,6 +369,104 @@ impl LmmApp {
             .map(Path::new)
             .filter(|game_dir| stardew::looks_like_game_dir(game_dir))
             .map(stardew::inspect_smapi);
+    }
+
+    fn clear_smapi_activity(&mut self) {
+        self.smapi_feedback = None;
+        self.smapi_watch_from = None;
+        self.next_smapi_scan = None;
+    }
+
+    fn begin_installer(
+        &mut self,
+        purpose: InstallerPurpose,
+        receiver: std::sync::mpsc::Receiver<InstallerEvent>,
+    ) {
+        if self.installer.is_some() || self.smapi.is_none() {
+            return;
+        }
+        self.installer = Some(InstallerTask {
+            purpose,
+            receiver,
+            progress: None,
+        });
+        self.smapi_feedback = None;
+        self.smapi_watch_from = None;
+        self.next_smapi_scan = None;
+    }
+
+    fn start_smapi_installer(&mut self, purpose: InstallerPurpose) {
+        if self.installer.is_some() || self.smapi.is_none() {
+            return;
+        }
+        let receiver = installer::spawn_smapi_installer();
+        self.begin_installer(purpose, receiver);
+    }
+
+    fn poll_installer(&mut self, ctx: &egui::Context) {
+        let Some(task) = self.installer.as_mut() else {
+            return;
+        };
+        let mut finished = None;
+        loop {
+            match task.receiver.try_recv() {
+                Ok(InstallerEvent::Progress(progress)) => task.progress = Some(progress),
+                Ok(InstallerEvent::Finished(result)) => {
+                    finished = Some(result);
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    finished = Some(Err("SMAPI 安装任务意外中断。".to_owned()));
+                    break;
+                }
+            }
+        }
+
+        let Some(result) = finished else {
+            ctx.request_repaint_after(Duration::from_millis(80));
+            return;
+        };
+        let Some(task) = self.installer.take() else {
+            return;
+        };
+        match result {
+            Ok(InstallerOutcome { version, .. }) => {
+                let installed_before = self.smapi.as_ref().is_some_and(|info| info.installed);
+                self.smapi_watch_from = Some(installed_before);
+                self.next_smapi_scan = Some(Instant::now() + Duration::from_millis(700));
+                self.smapi_feedback = Some(SmapiFeedback {
+                    text: task.purpose.completion_message(&version),
+                    color: theme::SUCCESS,
+                });
+                ctx.request_repaint_after(Duration::from_millis(800));
+            }
+            Err(error) => {
+                self.smapi_feedback = Some(SmapiFeedback {
+                    text: format!("无法打开 SMAPI 安装程序：{error}"),
+                    color: theme::DANGER,
+                });
+            }
+        }
+    }
+
+    fn poll_smapi_change(&mut self, ctx: &egui::Context) {
+        if self.smapi_watch_from.is_none() || self.current != Page::Settings {
+            return;
+        }
+        let now = Instant::now();
+        if self.next_smapi_scan.is_some_and(|next| now >= next) {
+            self.refresh_smapi();
+            let installed = self.smapi.as_ref().is_some_and(|info| info.installed);
+            if Some(installed) == self.smapi_watch_from {
+                self.next_smapi_scan = Some(now + Duration::from_millis(800));
+            } else {
+                self.smapi_watch_from = None;
+                self.next_smapi_scan = None;
+                self.smapi_feedback = None;
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(800));
     }
 
     fn status_message(&self) -> (String, Color32) {
@@ -339,6 +529,7 @@ impl LmmApp {
                     self.path_source = PathSource::Auto;
                     self.notice = Some(SettingsNotice::RestoredAuto);
                     self.refresh_smapi();
+                    self.clear_smapi_activity();
                 }
                 None => {
                     self.path_input.clear();
@@ -346,6 +537,7 @@ impl LmmApp {
                     self.path_source = PathSource::Missing;
                     self.notice = Some(SettingsNotice::ClearedMissing);
                     self.refresh_smapi();
+                    self.clear_smapi_activity();
                 }
             }
             return;
@@ -362,6 +554,7 @@ impl LmmApp {
                 self.applied_path = Some(cleaned);
                 self.path_source = PathSource::Manual;
                 self.refresh_smapi();
+                self.clear_smapi_activity();
                 self.notice = Some(if valid {
                     SettingsNotice::Saved
                 } else {
@@ -392,6 +585,7 @@ impl LmmApp {
             self.applied_path = Some(auto_path);
             self.path_source = PathSource::Auto;
             self.refresh_smapi();
+            self.clear_smapi_activity();
             self.notice = Some(match clear_result {
                 Ok(()) => SettingsNotice::AutoApplied,
                 Err(error) => SettingsNotice::SaveFailed(format!(
@@ -406,6 +600,7 @@ impl LmmApp {
             self.path_source = PathSource::Missing;
             self.notice = Some(SettingsNotice::AutoMissing);
             self.refresh_smapi();
+            self.clear_smapi_activity();
         }
     }
 
@@ -776,6 +971,7 @@ impl LmmApp {
             vec2(width + 18.0, rect.height()),
         );
         let mut action = SettingsAction::None;
+        let mut smapi_action = SmapiAction::None;
 
         let _ = ui.scope_builder(
             egui::UiBuilder::new()
@@ -896,7 +1092,7 @@ impl LmmApp {
                             status_line(ui, &status_text, status_color);
                             ui.add_space(if compact { 10.0 } else { 16.0 });
 
-                            let save_enabled = self.is_path_dirty();
+                            let save_enabled = self.is_path_dirty() && self.installer.is_none();
                             ui.allocate_ui_with_layout(
                                 vec2(ui.available_width(), 42.0),
                                 Layout::right_to_left(Align::Center),
@@ -915,7 +1111,7 @@ impl LmmApp {
                                         Id::unique(REDETECT_BUTTON_ID),
                                         "重新检测",
                                         ButtonKind::Secondary,
-                                        true,
+                                        self.installer.is_none(),
                                     ) {
                                         action = SettingsAction::Redetect;
                                     }
@@ -973,7 +1169,7 @@ impl LmmApp {
                             }
                         });
                         ui.add_space(if compact { 10.0 } else { 16.0 });
-                        self.smapi_card(ui, compact);
+                        self.smapi_card(ui, compact, &mut smapi_action);
                         ui.add_space(if compact { 10.0 } else { 18.0 });
                     });
             },
@@ -984,11 +1180,17 @@ impl LmmApp {
             SettingsAction::Redetect => self.redetect_path(),
             SettingsAction::None => {}
         }
+        match smapi_action {
+            SmapiAction::Install => self.start_smapi_installer(InstallerPurpose::Install),
+            SmapiAction::Uninstall => self.start_smapi_installer(InstallerPurpose::Uninstall),
+            SmapiAction::None => {}
+        }
     }
 
-    fn smapi_card(&self, ui: &mut Ui, compact: bool) {
+    fn smapi_card(&self, ui: &mut Ui, compact: bool, action: &mut SmapiAction) {
         let smapi = self.smapi.as_ref();
         let installed = smapi.is_some_and(|info| info.installed);
+        let busy = self.installer.is_some();
         let unavailable_badge = (
             "待检测",
             Color32::from_rgb(103, 114, 137),
@@ -1001,10 +1203,28 @@ impl LmmApp {
             Color32::from_rgb(232, 247, 241),
             Color32::from_rgb(34, 166, 123),
         );
-        let caption = match smapi {
+        let missing_badge = (
+            "未安装",
+            Color32::from_rgb(166, 98, 18),
+            Color32::from_rgb(255, 243, 224),
+            Color32::from_rgb(221, 152, 58),
+        );
+        let status_badge = match smapi {
+            None => unavailable_badge,
+            Some(info) if info.installed => installed_badge,
+            Some(_) => missing_badge,
+        };
+        let default_caption = match smapi {
             None => "请先设置有效的星露谷路径。",
             Some(info) if info.installed => "已安装，可正常加载模组。",
             Some(_) => "未检测到 SMAPI，安装后即可使用。",
+        };
+        let (caption, caption_color) = if let Some(task) = &self.installer {
+            (task.caption(), theme::ACCENT)
+        } else if let Some(feedback) = &self.smapi_feedback {
+            (feedback.text.clone(), feedback.color)
+        } else {
+            (default_caption.to_owned(), theme::TEXT_SECONDARY)
         };
 
         settings_card_frame(compact).show(ui, |ui| {
@@ -1026,40 +1246,50 @@ impl LmmApp {
                 ui.add_space(2.0);
                 ui.vertical(|ui| {
                     ui.add_space(1.0);
-                    ui.label(
-                        RichText::new("SMAPI 与游戏版本")
-                            .font(theme::bold(18.0))
-                            .color(theme::TEXT_PRIMARY),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("SMAPI 与游戏版本")
+                                .font(theme::bold(18.0))
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        let (label, foreground, background, dot) = status_badge;
+                        pill_badge(ui, label, foreground, background, dot);
+                    });
                     ui.add_space(2.0);
                     ui.add(
                         Label::new(
-                            RichText::new(caption)
+                            RichText::new(&caption)
                                 .font(theme::regular(12.5))
-                                .color(theme::TEXT_SECONDARY),
+                                .color(caption_color),
                         )
                         .wrap_mode(TextWrapMode::Wrap),
                     );
                 });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if smapi.is_none() {
-                        let (label, foreground, background, dot) = unavailable_badge;
-                        pill_badge(ui, label, foreground, background, dot);
-                    } else if installed {
-                        let (label, foreground, background, dot) = installed_badge;
-                        pill_badge(ui, label, foreground, background, dot);
-                    } else {
-                        // 占位按钮：用户要求先只显示按钮，当前不执行任何安装操作。
-                        let _ = action_button(
+                if smapi.is_some() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (label, kind, next_action) = if installed {
+                            ("卸载 SMAPI", ButtonKind::Secondary, SmapiAction::Uninstall)
+                        } else {
+                            ("安装 SMAPI", ButtonKind::Primary, SmapiAction::Install)
+                        };
+                        if action_button(
                             ui,
                             Id::unique(SMAPI_INSTALL_BUTTON_ID),
-                            "安装 SMAPI",
-                            ButtonKind::Primary,
-                            true,
-                        );
-                    }
-                });
+                            label,
+                            kind,
+                            !busy,
+                        ) {
+                            *action = next_action;
+                        }
+                    });
+                }
             });
+
+            if let Some(task) = &self.installer {
+                ui.add_space(if compact { 8.0 } else { 10.0 });
+                progress_bar(ui, task.fraction());
+                ui.add_space(if compact { 4.0 } else { 6.0 });
+            }
 
             if let Some(info) = smapi.filter(|info| info.installed) {
                 ui.add_space(if compact { 10.0 } else { 14.0 });
@@ -1077,6 +1307,10 @@ impl LmmApp {
 impl LmmApp {
     /// 供 eframe 和无窗口的 egui 测试共同使用的界面入口。
     fn show_ui(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        self.poll_installer(&ctx);
+        self.poll_smapi_change(&ctx);
+
         let editing_path = ui.memory(|memory| memory.has_focus(Id::unique(PATH_INPUT_ID)));
         if !editing_path {
             if ui.input(|input| input.key_pressed(Key::ArrowDown)) {
@@ -1139,6 +1373,21 @@ fn status_line(ui: &mut Ui, text: &str, color: Color32) {
     });
 }
 
+fn progress_bar(ui: &mut Ui, fraction: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+    let radius = CornerRadius::same(3);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, Color32::from_rgb(233, 236, 247));
+    let filled_width = rect.width() * fraction.clamp(0.0, 1.0);
+    if filled_width > 0.5 {
+        painter.rect_filled(
+            Rect::from_min_size(rect.min, vec2(filled_width, rect.height())),
+            radius,
+            theme::ACCENT,
+        );
+    }
+}
+
 fn settings_card_frame(compact: bool) -> Frame {
     Frame::new()
         .fill(theme::CARD_BG)
@@ -1196,13 +1445,20 @@ fn source_badge(ui: &mut Ui, source: PathSource) {
 }
 
 fn action_button(ui: &mut Ui, id: Id, label: &str, kind: ButtonKind, enabled: bool) -> bool {
-    let desired = vec2(
-        match kind {
-            ButtonKind::Primary => 112.0,
-            ButtonKind::Secondary => 104.0,
-        },
-        42.0,
-    );
+    let label_font = match kind {
+        ButtonKind::Primary => theme::bold(14.0),
+        ButtonKind::Secondary => theme::regular(14.0),
+    };
+    let label_width = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), label_font, Color32::BLACK)
+        .size()
+        .x;
+    let base_width = match kind {
+        ButtonKind::Primary => 112.0,
+        ButtonKind::Secondary => 104.0,
+    };
+    let desired = vec2((label_width + 40.0).max(base_width), 42.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let sense = if enabled {
         Sense::click()
@@ -1281,7 +1537,7 @@ fn action_button(ui: &mut Ui, id: Id, label: &str, kind: ButtonKind, enabled: bo
                 Color32::from_rgba_unmultiplied(255, 255, 255, 220),
             );
         }
-        ButtonKind::Secondary => {
+        ButtonKind::Secondary if enabled => {
             let mut fill = theme::mix(Color32::WHITE, Color32::from_rgb(242, 244, 250), hover_t);
             if pressed {
                 fill = Color32::from_rgb(235, 238, 248);
@@ -1306,6 +1562,26 @@ fn action_button(ui: &mut Ui, id: Id, label: &str, kind: ButtonKind, enabled: bo
                 label,
                 theme::regular(14.0),
                 theme::TEXT_PRIMARY,
+            );
+        }
+        ButtonKind::Secondary => {
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(radius),
+                Color32::from_rgb(247, 248, 251),
+            );
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(radius),
+                Stroke::new(1.0, Color32::from_rgb(229, 232, 240)),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                label,
+                theme::regular(14.0),
+                Color32::from_rgb(168, 177, 196),
             );
         }
     }
@@ -1603,12 +1879,12 @@ mod tests {
     }
 
     #[test]
-    fn smapi_install_button_is_visible_but_does_nothing_yet() {
-        let temp = TempDir::new("smapi-placeholder");
+    fn not_installed_smapi_shows_install_button() {
+        let temp = TempDir::new("smapi-install");
         let game = make_game_dir(&temp.0.join("game"));
         let ctx = egui::Context::default();
         theme::configure(&ctx);
-        let mut app = LmmApp::from_paths(None, Some(game.clone()), None);
+        let mut app = LmmApp::from_paths(None, Some(game), None);
         app.current = Page::Settings;
 
         let texts = run_frame(&ctx, &mut app, Vec::new(), 0.0);
@@ -1618,23 +1894,14 @@ mod tests {
                 .any(|text| text == "未检测到 SMAPI，安装后即可使用。")
         );
         assert!(texts.iter().any(|text| text == "安装 SMAPI"));
+        assert!(texts.iter().any(|text| text == "未安装"));
         assert!(!texts.iter().any(|text| text == "SMAPI 版本"));
+        assert!(!texts.iter().any(|text| text == "卸载 SMAPI"));
         assert!(app.smapi.as_ref().is_some_and(|info| !info.installed));
-
-        let install_rect = ctx
-            .read_response(Id::unique(SMAPI_INSTALL_BUTTON_ID))
-            .expect("SMAPI install button")
-            .rect;
-        click_at(&ctx, &mut app, install_rect.center(), 1.0);
-        let texts_after = run_frame(&ctx, &mut app, Vec::new(), 2.0);
-
-        assert!(app.smapi.as_ref().is_some_and(|info| !info.installed));
-        assert_eq!(app.current_page(), Page::Settings);
-        assert_eq!(app.path_source, PathSource::Auto);
-        assert_eq!(app.path_input, game);
-        assert_eq!(app.applied_path.as_deref(), Some(game.as_str()));
-        assert_eq!(app.notice, None);
-        assert!(texts_after.iter().any(|text| text == "安装 SMAPI"));
+        assert!(
+            ctx.read_response(Id::unique(SMAPI_INSTALL_BUTTON_ID))
+                .is_some()
+        );
     }
 
     #[test]
@@ -1656,6 +1923,7 @@ mod tests {
             "SMAPI 与游戏版本",
             "已安装，可正常加载模组。",
             "已安装",
+            "卸载 SMAPI",
             "SMAPI 版本",
             "游戏版本",
             "4.5.2",
@@ -1668,8 +1936,152 @@ mod tests {
         }
         assert!(
             ctx.read_response(Id::unique(SMAPI_INSTALL_BUTTON_ID))
-                .is_none()
+                .is_some()
         );
+    }
+
+    #[test]
+    fn installer_progress_completion_and_install_refresh_are_reflected_in_the_ui() {
+        let temp = TempDir::new("installer-install-flow");
+        let game = make_game_dir(&temp.0.join("game"));
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut app = LmmApp::from_paths(None, Some(game.clone()), None);
+        app.current = Page::Settings;
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.begin_installer(InstallerPurpose::Install, receiver);
+        assert!(app.installer.is_some());
+
+        sender
+            .send(InstallerEvent::Progress(InstallerProgress::Resolving))
+            .expect("send resolving");
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 0.0);
+        assert!(texts.iter().any(|text| text == "正在获取 SMAPI 最新版本…"));
+
+        sender
+            .send(InstallerEvent::Progress(InstallerProgress::Downloading {
+                version: "4.5.2".to_owned(),
+                received: 21 * 1024 * 1024,
+                total: Some(42 * 1024 * 1024),
+            }))
+            .expect("send downloading");
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 0.1);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "正在下载 SMAPI 4.5.2（50%，21.0 MB）…")
+        );
+
+        sender
+            .send(InstallerEvent::Progress(InstallerProgress::Extracting {
+                version: "4.5.2".to_owned(),
+            }))
+            .expect("send extracting");
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 0.2);
+        assert!(texts.iter().any(|text| text == "正在解压 SMAPI 安装包…"));
+
+        sender
+            .send(InstallerEvent::Progress(InstallerProgress::Launching {
+                version: "4.5.2".to_owned(),
+            }))
+            .expect("send launching");
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 0.3);
+        assert!(texts.iter().any(|text| text == "正在启动 SMAPI 安装程序…"));
+
+        sender
+            .send(InstallerEvent::Finished(Ok(InstallerOutcome {
+                version: "4.5.2".to_owned(),
+                script: "test installer script".to_owned(),
+            })))
+            .expect("send finished");
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 0.4);
+        assert!(app.installer.is_none());
+        assert_eq!(app.smapi_watch_from, Some(false));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("已启动 SMAPI 4.5.2 安装程序"))
+        );
+        assert!(texts.iter().any(|text| text.contains("安装选项")));
+
+        // 模拟用户在 SMAPI 安装窗口中完成安装，随后程序自动刷新状态。
+        install_fake_smapi(&game);
+        app.next_smapi_scan = Some(Instant::now());
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 0.5);
+        assert!(app.smapi.as_ref().is_some_and(|info| info.installed));
+        assert_eq!(app.smapi_watch_from, None);
+        assert!(app.smapi_feedback.is_none());
+        assert!(texts.iter().any(|text| text == "已安装"));
+        assert!(texts.iter().any(|text| text == "卸载 SMAPI"));
+        assert!(!texts.iter().any(|text| text == "安装 SMAPI"));
+    }
+
+    #[test]
+    fn installer_failure_is_reported_and_does_not_change_smapi_state() {
+        let temp = TempDir::new("installer-failure");
+        let game = make_game_dir(&temp.0.join("game"));
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut app = LmmApp::from_paths(None, Some(game), None);
+        app.current = Page::Settings;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.begin_installer(InstallerPurpose::Install, receiver);
+        sender
+            .send(InstallerEvent::Finished(Err("网络不可用".to_owned())))
+            .expect("send failure");
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 0.0);
+
+        assert!(app.installer.is_none());
+        assert!(app.smapi.as_ref().is_some_and(|info| !info.installed));
+        assert_eq!(
+            app.smapi_feedback
+                .as_ref()
+                .map(|feedback| feedback.text.as_str()),
+            Some("无法打开 SMAPI 安装程序：网络不可用")
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "无法打开 SMAPI 安装程序：网络不可用")
+        );
+    }
+
+    #[test]
+    fn uninstall_flow_uses_the_script_and_returns_to_not_installed_after_removal() {
+        let temp = TempDir::new("installer-uninstall-flow");
+        let game = make_game_dir(&temp.0.join("game"));
+        install_fake_smapi(&game);
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut app = LmmApp::from_paths(None, Some(game.clone()), None);
+        app.current = Page::Settings;
+        run_frame(&ctx, &mut app, Vec::new(), 0.0);
+        assert!(app.smapi.as_ref().is_some_and(|info| info.installed));
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.begin_installer(InstallerPurpose::Uninstall, receiver);
+        sender
+            .send(InstallerEvent::Finished(Ok(InstallerOutcome {
+                version: "4.5.2".to_owned(),
+                script: "test installer script".to_owned(),
+            })))
+            .expect("send finished");
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 0.1);
+        assert_eq!(app.smapi_watch_from, Some(true));
+        assert!(texts.iter().any(|text| text.contains("卸载选项")));
+
+        fs::remove_file(Path::new(&game).join("StardewModdingAPI.exe")).expect("remove fake smapi");
+        app.next_smapi_scan = Some(Instant::now());
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 0.2);
+        assert!(app.smapi.as_ref().is_some_and(|info| !info.installed));
+        assert!(texts.iter().any(|text| text == "安装 SMAPI"));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "未检测到 SMAPI，安装后即可使用。")
+        );
+        assert!(!texts.iter().any(|text| text == "卸载 SMAPI"));
     }
 
     #[test]

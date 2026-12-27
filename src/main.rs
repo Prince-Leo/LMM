@@ -2,6 +2,7 @@
 
 mod app;
 mod icons;
+mod installer;
 mod stardew;
 mod theme;
 

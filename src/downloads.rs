@@ -616,11 +616,6 @@ fn run_download_job(job: &DownloadJob) -> Result<PathBuf, JobFailure> {
     if job.cancel.load(Ordering::Relaxed) {
         return Err(JobFailure::Cancelled);
     }
-    let uri = links
-        .iter()
-        .map(|link| link.uri.trim())
-        .find(|uri| uri.starts_with("https://"))
-        .ok_or_else(|| JobFailure::Message("Nexus 未返回可用的 HTTPS 下载地址。".to_owned()))?;
     let title = {
         let name = file_info.name.trim();
         if name.is_empty() {
@@ -642,24 +637,31 @@ fn run_download_job(job: &DownloadJob) -> Result<PathBuf, JobFailure> {
         received: 0,
         total: total_bytes,
     });
+    let uris = https_download_uris(&links);
+    if uris.is_empty() {
+        return Err(JobFailure::Message(
+            "Nexus 未返回可用的 HTTPS 下载地址。".to_owned(),
+        ));
+    }
     let final_path = unique_download_path(&job.downloads_dir, &file_name);
     let part_path = job
         .downloads_dir
         .join(format!(".lmm-{}-{}.part", job.id, job.link.file_id));
-    let _ = fs::remove_file(&part_path);
-    let result = download_to_path(
-        uri,
-        &part_path,
-        total_bytes,
-        &job.cancel,
-        &mut |received, total| {
-            let _ = job.sender.send(DownloadEvent::Progress {
-                id: job.id,
-                received,
-                total,
-            });
-        },
-    );
+    let result = download_from_mirrors(&uris, &part_path, &job.cancel, |uri| {
+        download_to_path(
+            uri,
+            &part_path,
+            total_bytes,
+            &job.cancel,
+            &mut |received, total| {
+                let _ = job.sender.send(DownloadEvent::Progress {
+                    id: job.id,
+                    received,
+                    total,
+                });
+            },
+        )
+    });
     match result {
         Ok(()) => {
             if let Err(error) = fs::rename(&part_path, &final_path) {
@@ -673,6 +675,70 @@ fn run_download_job(job: &DownloadJob) -> Result<PathBuf, JobFailure> {
             Err(error)
         }
     }
+}
+
+/// Nexus 的下载地址可能把文件名中的空格保留为原始字符。ureq 的 URI 解析器
+/// 会拒绝它们，所以先用 url 解析并编码，再交给 HTTP 客户端。
+fn normalize_download_uri(raw: &str) -> Option<String> {
+    let url = Url::parse(raw.trim()).ok()?;
+    if url.scheme() != "https" || url.host_str().is_none() {
+        return None;
+    }
+    Some(url.to_string())
+}
+
+fn https_download_uris(links: &[DownloadLink]) -> Vec<String> {
+    let mut uris = Vec::new();
+    for link in links {
+        let Some(uri) = normalize_download_uri(&link.uri) else {
+            continue;
+        };
+        if !uris.contains(&uri) {
+            uris.push(uri);
+        }
+    }
+    uris
+}
+
+fn download_from_mirrors(
+    uris: &[String],
+    part_path: &Path,
+    cancel: &AtomicBool,
+    mut attempt: impl FnMut(&str) -> Result<(), JobFailure>,
+) -> Result<(), JobFailure> {
+    let mut failures = Vec::new();
+    for uri in uris {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = fs::remove_file(part_path);
+            return Err(JobFailure::Cancelled);
+        }
+        let _ = fs::remove_file(part_path);
+        match attempt(uri) {
+            Ok(()) => return Ok(()),
+            Err(JobFailure::Cancelled) => {
+                let _ = fs::remove_file(part_path);
+                return Err(JobFailure::Cancelled);
+            }
+            Err(JobFailure::Message(message)) => {
+                let _ = fs::remove_file(part_path);
+                let host = Url::parse(uri)
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_owned))
+                    .unwrap_or_else(|| "下载服务器".to_owned());
+                failures.push(format!("{host}：{message}"));
+            }
+        }
+    }
+    let message = match failures.as_slice() {
+        [] => "Nexus 未返回可用的 HTTPS 下载地址。".to_owned(),
+        [only] => only.clone(),
+        _ => format!(
+            "{} 个下载地址均失败：{}",
+            failures.len(),
+            failures.join("；")
+        ),
+    };
+    Err(JobFailure::Message(message))
 }
 
 fn fetch_file_info(link: &NxmLink, key: &str) -> Result<NexusFileInfo, JobFailure> {
@@ -925,9 +991,66 @@ fn transfer_error(error: ureq::Error) -> String {
         }
         ureq::Error::StatusCode(404) => "下载服务器未找到文件（HTTP 404）。".to_owned(),
         ureq::Error::StatusCode(429) => "下载服务器请求过多（HTTP 429），请稍后重试。".to_owned(),
+        ureq::Error::StatusCode(code @ 500..=599) => {
+            format!("下载服务器暂时不可用（HTTP {code}），请稍后重试。")
+        }
         ureq::Error::StatusCode(code) => format!("下载失败（HTTP {code}）。"),
-        _ => "下载连接失败，请检查网络连接后重试。".to_owned(),
+        ureq::Error::Timeout(timeout) => timeout_error(timeout),
+        ureq::Error::HostNotFound => {
+            "找不到下载服务器（DNS 解析失败）。请检查网络、DNS 或代理设置后重试。".to_owned()
+        }
+        ureq::Error::ConnectionFailed => {
+            "无法连接下载服务器。请检查网络、VPN/代理或防火墙后重试。".to_owned()
+        }
+        ureq::Error::Io(error) => io_transfer_error(&error),
+        ureq::Error::Tls(reason) => format!("无法与下载服务器建立 HTTPS 连接：{reason}。"),
+        ureq::Error::NativeTls(error) => {
+            format!("无法与下载服务器建立 HTTPS 连接（系统 TLS）：{error}。")
+        }
+        ureq::Error::TooManyRedirects => {
+            "下载服务器的重定向次数过多。请稍后重试，或重新从 Nexus 文件页获取链接。".to_owned()
+        }
+        ureq::Error::RedirectFailed => "下载服务器重定向失败，请稍后重试。".to_owned(),
+        ureq::Error::Protocol(error) => {
+            format!("下载服务器返回了无法解析的响应（{error}），请稍后重试。")
+        }
+        ureq::Error::Http(error) => {
+            format!("Nexus 返回的下载地址或响应格式无效（{error}）。")
+        }
+        ureq::Error::BadUri(_) => {
+            "Nexus 返回的下载地址格式无效。请重新从 Nexus 文件页获取链接。".to_owned()
+        }
+        ureq::Error::InvalidProxyUrl | ureq::Error::ConnectProxyFailed(_) => {
+            "代理连接失败。请检查系统代理或 HTTP_PROXY/HTTPS_PROXY 环境变量后重试。".to_owned()
+        }
+        _ => "下载连接失败（未知网络错误）。请检查网络、VPN/代理或防火墙后重试。".to_owned(),
     }
+}
+
+fn timeout_error(timeout: ureq::Timeout) -> String {
+    let reason = match timeout {
+        ureq::Timeout::Resolve => "解析下载服务器地址超时",
+        ureq::Timeout::Connect => "连接下载服务器超时",
+        ureq::Timeout::RecvResponse => "等待下载服务器响应超时",
+        ureq::Timeout::RecvBody => "接收下载数据超时",
+        _ => "下载网络操作超时",
+    };
+    format!("{reason}。请检查网络、VPN/代理或防火墙后重试。")
+}
+
+fn io_transfer_error(error: &std::io::Error) -> String {
+    let reason = match error.kind() {
+        std::io::ErrorKind::TimedOut => "连接超时",
+        std::io::ErrorKind::ConnectionRefused => "连接被拒绝",
+        std::io::ErrorKind::ConnectionReset => "连接被服务器重置",
+        std::io::ErrorKind::ConnectionAborted => "连接被中止",
+        std::io::ErrorKind::NotConnected => "网络未连接",
+        std::io::ErrorKind::NetworkUnreachable => "网络不可达",
+        std::io::ErrorKind::HostUnreachable => "无法到达下载服务器",
+        std::io::ErrorKind::PermissionDenied => "系统拒绝了网络访问",
+        _ => "网络读写失败",
+    };
+    format!("下载连接失败：{reason}（{error}）。请检查网络、VPN/代理或防火墙后重试。")
 }
 
 fn open_downloads_folder() -> Result<(), String> {
@@ -1805,5 +1928,93 @@ mod tests {
             ctx.read_response(Id::unique(("download_task_cancel", 7)))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn download_uris_are_percent_encoded_filtered_and_deduplicated() {
+        let links = vec![
+            DownloadLink {
+                uri: "https://supporter-files.nexus-cdn.com/1303/5098/Generic Mod Config Menu 1.16.0.zip?md5=abc&expires=1".to_owned(),
+            },
+            DownloadLink {
+                uri: "https://supporter-files.nexus-cdn.com/1303/5098/Generic%20Mod%20Config%20Menu%201.16.0.zip?md5=abc&expires=1".to_owned(),
+            },
+            DownloadLink {
+                uri: "http://cf-files.nexusmods.com/cdn/insecure.zip".to_owned(),
+            },
+            DownloadLink {
+                uri: "https://cf-files.nexusmods.com/cdn/Static Name.zip".to_owned(),
+            },
+        ];
+        assert_eq!(
+            https_download_uris(&links),
+            [
+                "https://supporter-files.nexus-cdn.com/1303/5098/Generic%20Mod%20Config%20Menu%201.16.0.zip?md5=abc&expires=1",
+                "https://cf-files.nexusmods.com/cdn/Static%20Name.zip",
+            ]
+        );
+        assert_eq!(normalize_download_uri("not a url"), None);
+    }
+
+    #[test]
+    fn download_falls_back_to_the_next_mirror() {
+        let temp = TempDir::new("mirror");
+        let part = temp.0.join(".download.part");
+        let cancel = AtomicBool::new(false);
+        let uris = [
+            "https://mirror-one.example/mod.zip".to_owned(),
+            "https://mirror-two.example/mod.zip".to_owned(),
+        ];
+        let mut attempts = 0;
+        let result = download_from_mirrors(&uris, &part, &cancel, |_uri| {
+            attempts += 1;
+            if attempts == 1 {
+                fs::write(&part, b"partial").expect("write partial attempt");
+                Err(JobFailure::Message("无法连接下载服务器。".to_owned()))
+            } else {
+                assert!(!part.exists(), "failed partial file must be removed");
+                fs::write(&part, b"complete").expect("write completed attempt");
+                Ok(())
+            }
+        });
+        assert!(result.is_ok());
+        assert_eq!(attempts, 2);
+        assert_eq!(fs::read(&part).expect("read completed file"), b"complete");
+    }
+
+    #[test]
+    fn all_mirror_failures_report_hosts_and_reasons() {
+        let temp = TempDir::new("mirror-errors");
+        let part = temp.0.join(".download.part");
+        let cancel = AtomicBool::new(false);
+        let uris = [
+            "https://mirror-one.example/mod.zip".to_owned(),
+            "https://mirror-two.example/mod.zip".to_owned(),
+        ];
+        let result = download_from_mirrors(&uris, &part, &cancel, |uri| {
+            let reason = if uri.contains("one") {
+                "无法连接下载服务器。"
+            } else {
+                "下载服务器暂时不可用（HTTP 503）。"
+            };
+            Err(JobFailure::Message(reason.to_owned()))
+        });
+        let Err(JobFailure::Message(message)) = result else {
+            panic!("both mirror attempts must fail");
+        };
+        assert!(message.contains("2 个下载地址均失败"));
+        assert!(message.contains("mirror-one.example：无法连接下载服务器。"));
+        assert!(message.contains("mirror-two.example：下载服务器暂时不可用（HTTP 503）。"));
+    }
+
+    #[test]
+    fn transfer_errors_keep_actionable_details() {
+        assert!(transfer_error(ureq::Error::HostNotFound).contains("DNS 解析失败"));
+        let reset = ureq::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset by peer",
+        ));
+        assert!(transfer_error(reset).contains("连接被服务器重置"));
+        assert!(transfer_error(ureq::Error::StatusCode(403)).contains("下载地址已失效"));
     }
 }

@@ -13,8 +13,8 @@ pub enum Page {
     Manage,
     Tour,
     Download,
-    About,
     Backup,
+    About,
     Settings,
 }
 
@@ -24,8 +24,8 @@ impl Page {
         Self::Manage,
         Self::Tour,
         Self::Download,
-        Self::About,
         Self::Backup,
+        Self::About,
         Self::Settings,
     ];
 
@@ -71,8 +71,8 @@ impl Page {
             Self::Manage => 1,
             Self::Tour => 2,
             Self::Download => 3,
-            Self::About => 4,
-            Self::Backup => 5,
+            Self::Backup => 4,
+            Self::About => 5,
             Self::Settings => 6,
         }
     }
@@ -192,7 +192,7 @@ impl LmmApp {
         painter.text(
             pos2(logo.right() + 15.0, rect.top() + 64.0),
             Align2::LEFT_CENTER,
-            "游戏管理中心",
+            "星露谷mod管理器",
             theme::regular(11.5),
             theme::SIDEBAR_MUTED,
         );
@@ -577,7 +577,7 @@ mod tests {
         let labels: Vec<&str> = Page::ALL.iter().map(|page| page.label()).collect();
         assert_eq!(
             labels,
-            ["首页", "管理", "游览", "下载", "关于", "备份", "设置"]
+            ["首页", "管理", "游览", "下载", "备份", "关于", "设置"]
         );
     }
 
@@ -629,6 +629,7 @@ mod tests {
         let mut app = LmmApp::default();
 
         let home_texts = run_frame(&ctx, &mut app, Vec::new(), 0.0);
+        assert!(home_texts.iter().any(|text| text == "星露谷mod管理器"));
         assert!(home_texts.iter().any(|text| text == "欢迎使用"));
         assert!(home_texts.iter().any(|text| text == "祝您游玩愉快！"));
 
@@ -641,10 +642,16 @@ mod tests {
         assert!(!blank_texts.iter().any(|text| text == "欢迎使用"));
         assert!(!blank_texts.iter().any(|text| text == "祝您游玩愉快！"));
 
+        // 第 5 项是“备份”，第 6 项是“关于”。
+        click_at(&ctx, &mut app, pos2(116.0, 374.0), 2.5);
+        assert_eq!(app.current_page(), Page::Backup);
+        click_at(&ctx, &mut app, pos2(116.0, 426.0), 3.0);
+        assert_eq!(app.current_page(), Page::About);
+
         // 点击“首页”后欢迎内容恢复。
-        click_at(&ctx, &mut app, pos2(116.0, 166.0), 3.0);
+        click_at(&ctx, &mut app, pos2(116.0, 166.0), 4.0);
         assert_eq!(app.current_page(), Page::Home);
-        let home_again = run_frame(&ctx, &mut app, Vec::new(), 4.0);
+        let home_again = run_frame(&ctx, &mut app, Vec::new(), 5.0);
         assert!(home_again.iter().any(|text| text == "欢迎使用"));
         assert!(home_again.iter().any(|text| text == "祝您游玩愉快！"));
     }

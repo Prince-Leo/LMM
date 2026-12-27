@@ -14,8 +14,7 @@ const INSTALLER_FILE_PREFIX: &str = "SMAPI-";
 const INSTALLER_FILE_SUFFIX: &str = "-installer.zip";
 const STALE_INSTALLER_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const MANAGER_DIR_NAME: &str = "LMManager";
-const WORK_DIR_NAME: &str = ".work";
-const GUIDE_FILE_NAME: &str = "使用说明.txt";
+const STAGING_DIR_NAME: &str = "smapi-staging";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallerDownload {
@@ -61,24 +60,23 @@ pub fn spawn_smapi_installer() -> Receiver<InstallerEvent> {
     receiver
 }
 
-/// 在用户文档文件夹创建 `LMManager`，写入使用说明，并清理上次异常退出遗留的工作目录。
+/// 在用户文档文件夹创建 `LMManager`，并清理上次异常退出遗留的临时下载目录。
 pub fn initialize_manager_directory() {
-    if let Ok(base) = ensure_manager_dir() {
-        cleanup_older_than(&base.join(WORK_DIR_NAME), STALE_INSTALLER_AGE);
-        #[cfg(target_os = "windows")]
-        {
-            // 清理旧版本遗留在缓存目录或 TEMP 下的安装工作目录。
-            if let Some(local) = env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
-                cleanup_older_than(
-                    &PathBuf::from(local).join("LMM").join("smapi-installer"),
-                    STALE_INSTALLER_AGE,
-                );
-            }
+    let _ = ensure_manager_dir();
+    cleanup_older_than(&staging_root(), STALE_INSTALLER_AGE);
+    #[cfg(target_os = "windows")]
+    {
+        // 清理旧版本遗留在缓存目录或 TEMP 下的临时下载目录。
+        if let Some(local) = env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
             cleanup_older_than(
-                &env::temp_dir().join("LMM").join("smapi-installer"),
+                &PathBuf::from(local).join("LMM").join("smapi-installer"),
                 STALE_INSTALLER_AGE,
             );
         }
+        cleanup_older_than(
+            &env::temp_dir().join("LMM").join("smapi-installer"),
+            STALE_INSTALLER_AGE,
+        );
     }
 }
 
@@ -192,35 +190,20 @@ struct PreparedInstaller {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CachedInstaller {
-    version: String,
+    version: Option<String>,
     script: PathBuf,
 }
 
-/// 优先复用 `LMManager` 中已解压的安装器或已下载的 zip；两者都没有时才访问官网。
+/// 优先复用 `LMManager` 中已解压的原始安装器；没有时才访问官网下载。
 fn prepare_installer(
     sender: &Sender<InstallerEvent>,
     base: &Path,
 ) -> Result<PreparedInstaller, String> {
-    if let Some(cached) = find_extracted_cache(base) {
-        if let Some(installer_dir) = cached.script.parent() {
-            localize_installer_scripts(installer_dir)?;
-        }
+    if let Some(cached) = find_cached_installer(base) {
         return Ok(PreparedInstaller {
-            version: cached.version,
+            version: cached.version.unwrap_or_else(|| "未知".to_owned()),
             script: cached.script,
         });
-    }
-
-    if let Some((version, archive_path)) = find_archive_cache(base) {
-        if !send_progress(
-            sender,
-            InstallerProgress::Extracting {
-                version: version.clone(),
-            },
-        ) {
-            return Err("安装任务已取消。".to_owned());
-        }
-        return install_archive_into_cache(&archive_path, base, &version);
     }
 
     if !send_progress(sender, InstallerProgress::Resolving) {
@@ -230,11 +213,9 @@ fn prepare_installer(
     if !send_progress(sender, InstallerProgress::Resolving) {
         return Err("安装任务已取消。".to_owned());
     }
-    let archive_path = base.join(format!(
-        "{INSTALLER_FILE_PREFIX}{}{INSTALLER_FILE_SUFFIX}",
-        download.version
-    ));
+    let staging_dir = create_work_dir()?;
     let result = (|| {
+        let archive_path = staging_dir.join("SMAPI-installer.zip");
         download_archive(sender, &download, &archive_path)?;
         if !send_progress(
             sender,
@@ -246,9 +227,7 @@ fn prepare_installer(
         }
         install_archive_into_cache(&archive_path, base, &download.version)
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&archive_path);
-    }
+    let _ = fs::remove_dir_all(staging_dir);
     result
 }
 
@@ -257,7 +236,7 @@ fn install_archive_into_cache(
     base: &Path,
     version: &str,
 ) -> Result<PreparedInstaller, String> {
-    let work_dir = create_work_dir(base)?;
+    let work_dir = create_work_dir()?;
     let result = (|| {
         let extract_dir = work_dir.join("extracted");
         extract_archive(archive_path, &extract_dir)?;
@@ -267,15 +246,15 @@ fn install_archive_into_cache(
             .parent()
             .ok_or_else(|| "SMAPI 安装脚本缺少所在目录。".to_owned())?
             .to_path_buf();
-        localize_installer_scripts(&staged_root)?;
-
-        let final_dir = base.join(format!("{INSTALLER_FILE_PREFIX}{version}"));
+        let target_name = staged_root
+            .file_name()
+            .ok_or_else(|| "解压后的 SMAPI 安装器缺少目录名。".to_owned())?;
+        let final_dir = base.join(target_name);
         if final_dir.exists() {
             fs::remove_dir_all(&final_dir)
-                .map_err(|error| format!("无法更新已缓存的 SMAPI 安装器：{error}"))?;
+                .map_err(|error| format!("无法更新 LMManager 中已有的 SMAPI 安装器：{error}"))?;
         }
-        fs::rename(&staged_root, &final_dir)
-            .map_err(|error| format!("无法保存解压后的 SMAPI 安装器：{error}"))?;
+        move_directory(&staged_root, &final_dir)?;
 
         let script = final_dir.join(installer_script_name());
         if !script.is_file() {
@@ -288,6 +267,32 @@ fn install_archive_into_cache(
     })();
     let _ = fs::remove_dir_all(work_dir);
     result
+}
+
+/// 临时目录与“文档”文件夹可能不在同一个磁盘，因此先尝试重命名，失败时递归复制。
+fn move_directory(source: &Path, destination: &Path) -> Result<(), String> {
+    if fs::rename(source, destination).is_ok() {
+        return Ok(());
+    }
+    copy_directory(source, destination)
+        .map_err(|error| format!("无法保存解压后的 SMAPI 安装器：{error}"))?;
+    let _ = fs::remove_dir_all(source);
+    Ok(())
+}
+
+fn copy_directory(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::create_dir_all(destination)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let target = destination.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_directory(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
 }
 
 fn version_is_valid(version: &str) -> bool {
@@ -304,67 +309,69 @@ fn version_key(version: &str) -> Vec<u64> {
         .collect()
 }
 
-fn version_from_extracted_dir_name(name: &str) -> Option<String> {
-    let version = name.strip_prefix(INSTALLER_FILE_PREFIX)?;
-    let version = version.strip_suffix("-installer").unwrap_or(version);
+fn version_from_installer_dir_name(name: &str) -> Option<String> {
+    let rest = name.trim().strip_prefix("SMAPI")?;
+    let rest = rest.strip_prefix('-').unwrap_or(rest).trim_start();
+    let version = rest
+        .strip_suffix("-installer")
+        .or_else(|| rest.strip_suffix(" installer"))
+        .unwrap_or(rest)
+        .trim();
     version_is_valid(version).then(|| version.to_owned())
 }
 
-fn version_from_archive_name(name: &str) -> Option<String> {
-    let version = name
-        .strip_prefix(INSTALLER_FILE_PREFIX)?
-        .strip_suffix(INSTALLER_FILE_SUFFIX)?;
-    version_is_valid(version).then(|| version.to_owned())
+fn version_from_script_path(script: &Path, base: &Path) -> Option<String> {
+    let relative = script.strip_prefix(base).ok()?;
+    relative.components().find_map(|component| {
+        component
+            .as_os_str()
+            .to_str()
+            .and_then(version_from_installer_dir_name)
+    })
 }
 
-fn find_extracted_cache(base: &Path) -> Option<CachedInstaller> {
+/// 在 `LMManager` 中查找原始解压后的 SMAPI 安装器（支持原始文件夹名、嵌套文件夹或直接解压到根目录）。
+fn find_cached_installer(base: &Path) -> Option<CachedInstaller> {
     let script_name = installer_script_name();
     if script_name.is_empty() {
         return None;
     }
-    let mut best: Option<(Vec<u64>, CachedInstaller)> = None;
+
+    let direct_script = base.join(script_name);
+    let mut best: Option<(Option<Vec<u64>>, CachedInstaller)> =
+        direct_script.is_file().then_some({
+            (
+                None,
+                CachedInstaller {
+                    version: None,
+                    script: direct_script,
+                },
+            )
+        });
+
     for entry in fs::read_dir(base).ok()?.flatten() {
         let path = entry.path();
         if !path.is_dir() {
             continue;
         }
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        let Some(script) = find_installer_script(&path) else {
             continue;
         };
-        let Some(version) = version_from_extracted_dir_name(name) else {
-            continue;
+        let version = version_from_script_path(&script, base);
+        let key = version.as_deref().map(version_key);
+        let is_better = match &best {
+            None => true,
+            Some((best_key, _)) => match (&key, best_key) {
+                (Some(key), Some(best_key)) => key > best_key,
+                (Some(_), None) => true,
+                _ => false,
+            },
         };
-        let script = path.join(script_name);
-        if !script.is_file() {
-            continue;
-        }
-        let key = version_key(&version);
-        if best.as_ref().is_none_or(|(best_key, _)| key > *best_key) {
+        if is_better {
             best = Some((key, CachedInstaller { version, script }));
         }
     }
     best.map(|(_, cached)| cached)
-}
-
-fn find_archive_cache(base: &Path) -> Option<(String, PathBuf)> {
-    let mut best: Option<(Vec<u64>, String, PathBuf)> = None;
-    for entry in fs::read_dir(base).ok()?.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        let Some(version) = version_from_archive_name(name) else {
-            continue;
-        };
-        let key = version_key(&version);
-        if best.as_ref().is_none_or(|(best_key, _, _)| key > *best_key) {
-            best = Some((key, version, path));
-        }
-    }
-    best.map(|(_, version, path)| (version, path))
 }
 
 fn download_archive(
@@ -538,159 +545,21 @@ fn ensure_manager_dir() -> Result<PathBuf, String> {
     let documents = documents_directory().ok_or_else(|| "无法定位用户文档文件夹。".to_owned())?;
     let base = documents.join(MANAGER_DIR_NAME);
     fs::create_dir_all(&base).map_err(|error| format!("无法创建 LMManager 文件夹：{error}"))?;
-    ensure_guide(&base)?;
     Ok(base)
 }
 
-fn ensure_guide(base: &Path) -> Result<(), String> {
-    let guide_path = base.join(GUIDE_FILE_NAME);
-    if guide_path.exists() {
-        return Ok(());
-    }
-    fs::write(&guide_path, GUIDE_TEXT)
-        .map_err(|error| format!("无法写入 LMManager 使用说明：{error}"))
+fn staging_root() -> PathBuf {
+    env::temp_dir().join("LMM").join(STAGING_DIR_NAME)
 }
 
-fn create_work_dir(base: &Path) -> Result<PathBuf, String> {
+fn create_work_dir() -> Result<PathBuf, String> {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos());
-    let work_dir = base
-        .join(WORK_DIR_NAME)
-        .join(format!("run-{}-{nonce}", std::process::id()));
-    fs::create_dir_all(&work_dir).map_err(|error| format!("无法创建安装工作目录：{error}"))?;
+    let work_dir = staging_root().join(format!("run-{}-{nonce}", std::process::id()));
+    fs::create_dir_all(&work_dir).map_err(|error| format!("无法创建临时下载目录：{error}"))?;
     Ok(work_dir)
 }
-
-/// 保留官方三个启动脚本的安装器逻辑，仅将提示信息和注释汉化。
-fn localize_installer_scripts(installer_dir: &Path) -> Result<(), String> {
-    let scripts = [
-        (
-            "install on Windows.bat",
-            WINDOWS_INSTALL_SCRIPT.replace('\n', "\r\n"),
-        ),
-        (
-            "install on Windows.ps1",
-            format!("\u{feff}{}", WINDOWS_INSTALL_PS1.replace('\n', "\r\n")),
-        ),
-        ("install on Linux.sh", LINUX_INSTALL_SCRIPT.to_owned()),
-        ("install on macOS.command", MACOS_INSTALL_SCRIPT.to_owned()),
-    ];
-    for (file_name, contents) in scripts {
-        let path = installer_dir.join(file_name);
-        fs::write(&path, contents)
-            .map_err(|error| format!("无法写入汉化后的 {file_name}：{error}"))?;
-    }
-    Ok(())
-}
-
-const GUIDE_TEXT: &str = r#"LMManager 使用说明
-
-这个文件夹由 LMM 自动创建，用来保存 SMAPI 官方安装器。安装包只需下载一次，
-以后点击“安装 SMAPI”或“卸载 SMAPI”都会直接复用这里的本地文件，不再重复访问官网。
-
-文件夹里会包含：
-- SMAPI-x.y.z-installer.zip：从 SMAPI 官网下载的原始安装包。
-- SMAPI-x.y.z：已经解压的安装器，三个启动脚本的提示已汉化为中文。
-- 使用说明.txt：本说明。
-- .work：下载或解压时临时使用的工作目录，完成后会自动清理。
-
-安装或卸载 SMAPI：
-1. 在 LMM 的设置页点击“安装 SMAPI”或“卸载 SMAPI”。
-2. 程序会打开一个单独的安装窗口，请按窗口里的提示操作。
-3. 如果询问要把 SMAPI 安装到哪里，请选择星露谷所在的游戏文件夹。
-4. 当窗口询问 “What do you want to do?” 时：
-   - 输入 1 并按回车：安装 SMAPI。
-   - 输入 2 并按回车：卸载 SMAPI。
-5. 完成后关闭安装窗口，回到 LMM 设置页，状态和版本会自动更新。
-
-提示：
-- 安装或卸载由 SMAPI 官方安装器完成，LMM 不会替你选择选项，也不会静默安装。
-- 三个启动脚本里的启动提示已经汉化；SMAPI 安装器自身的交互菜单仍是官方英文界面。
-- 安装窗口运行期间，请不要删除或移动这个文件夹里的 SMAPI 文件。
-"#;
-
-const WINDOWS_INSTALL_SCRIPT: &str = r##"@echo off
-setlocal
-REM LMM: launch the localized PowerShell helper in this console window.
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0install on Windows.ps1"
-exit /b %ERRORLEVEL%
-"##;
-
-const WINDOWS_INSTALL_PS1: &str = r#"$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-$OutputEncoding = [Console]::OutputEncoding
-$installerDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$tempDir = [System.IO.Path]::GetTempPath().TrimEnd('\')
-if ($installerDir.IndexOf($tempDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-    Write-Host '提示：安装程序不能直接从压缩包内运行，请先完整解压。'
-    Write-Host ''
-    Read-Host '按回车键关闭窗口'
-    exit 1
-}
-
-$dll = Join-Path $installerDir 'internal\windows\SMAPI.Installer.dll'
-$exe = Join-Path $installerDir 'internal\windows\SMAPI.Installer.exe'
-if (-not (Test-Path -LiteralPath $dll)) {
-    Write-Host '安装文件不完整，可能被杀毒软件隔离了。'
-    Write-Host "缺少文件：$dll"
-    Write-Host ''
-    Read-Host '按回车键关闭窗口'
-    exit 1
-}
-if (-not (Test-Path -LiteralPath $exe)) {
-    Write-Host '安装文件不完整，可能被杀毒软件隔离了。'
-    Write-Host "缺少文件：$exe"
-    Write-Host ''
-    Read-Host '按回车键关闭窗口'
-    exit 1
-}
-
-& $exe
-if ($LASTEXITCODE -ne 0) {
-    Write-Host ''
-    Write-Host 'SMAPI 安装程序运行失败，请查看上方错误信息。'
-    Write-Host ''
-    Read-Host '按回车键关闭窗口'
-    exit 1
-}
-exit 0
-"#;
-
-const LINUX_INSTALL_SCRIPT: &str = r##"#!/usr/bin/env bash
-
-# LMM：保留官方 SMAPI 安装器启动逻辑，并将提示信息汉化。
-# 如果当前没有可用终端，尝试自动打开一个终端窗口。
-function open_in_terminal {
-    if which konsole 2>&1 >/dev/null; then
-        konsole -e $1
-    elif which alacritty 2>&1 >/dev/null; then
-        alacritty -e $1
-    elif which gnome-terminal 2>&1 >/dev/null; then
-        gnome-terminal -- $1
-    elif which xterm 2>&1 >/dev/null; then
-        xterm -e $1
-    else
-        notify-send --app-name="SMAPI 安装程序" --urgency=critical "未找到可用的终端模拟器。请手动打开终端，然后运行当前目录中的“install on Linux.sh”。"
-    fi
-}
-
-cd "`dirname "$0"`"
-if [ -t 0 ]; then
-    ./internal/linux/SMAPI.Installer
-else
-    open_in_terminal ./internal/linux/SMAPI.Installer
-fi
-"##;
-
-const MACOS_INSTALL_SCRIPT: &str = r##"#!/usr/bin/env bash
-
-# LMM：在“终端”窗口中启动官方 SMAPI 安装程序。
-cd "`dirname "$0"`"
-
-xattr -r -d com.apple.quarantine internal
-internal/macOS/SMAPI.Installer
-"##;
 
 #[cfg(target_os = "windows")]
 fn installer_script_name() -> &'static str {
@@ -895,133 +764,55 @@ mod tests {
     }
 
     #[test]
-    fn localized_scripts_keep_installer_logic_and_include_chinese_prompts() {
-        let temp = TempDir::new("localized-scripts");
-        localize_installer_scripts(&temp.0).expect("write localized scripts");
-
-        let windows = fs::read_to_string(temp.0.join("install on Windows.bat"))
-            .expect("read localized Windows script");
-        assert!(windows.starts_with("@echo off\r\n"));
-        assert!(windows.is_ascii());
-        assert!(windows.contains("install on Windows.ps1"));
-        assert!(windows.contains("\r\n"));
-
-        let powershell = fs::read_to_string(temp.0.join("install on Windows.ps1"))
-            .expect("read localized Windows helper");
-        assert!(powershell.starts_with('\u{feff}'));
-        assert!(powershell.contains("安装程序不能直接从压缩包内运行"));
-        assert!(powershell.contains("SMAPI.Installer.dll"));
-        assert!(powershell.contains("SMAPI.Installer.exe"));
-        assert!(powershell.contains("Read-Host"));
-
-        let linux = fs::read_to_string(temp.0.join("install on Linux.sh"))
-            .expect("read localized Linux script");
-        assert!(linux.starts_with("#!/usr/bin/env bash\n"));
-        assert!(linux.contains("未找到可用的终端模拟器"));
-        assert!(linux.contains("./internal/linux/SMAPI.Installer"));
-
-        let macos = fs::read_to_string(temp.0.join("install on macOS.command"))
-            .expect("read localized macOS script");
-        assert!(macos.starts_with("#!/usr/bin/env bash\n"));
-        assert!(macos.contains("xattr -r -d com.apple.quarantine internal"));
-        assert!(macos.contains("internal/macOS/SMAPI.Installer"));
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn localized_windows_script_runs_and_prints_chinese_missing_file_prompt() {
-        use std::{os::windows::process::CommandExt, process::Stdio};
-
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_nanos());
-        let test_dir = env::current_dir()
-            .expect("current dir")
-            .join("target")
-            .join(format!(
-                "lmm-localized-batch-{}-{nonce}",
-                NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-            ));
-        fs::create_dir_all(&test_dir).expect("create batch test dir");
-        localize_installer_scripts(&test_dir).expect("write localized scripts");
-
-        let mut child = Command::new("cmd")
-            .arg("/C")
-            .arg("call")
-            .arg("install on Windows.bat")
-            .current_dir(&test_dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .creation_flags(0x0800_0000)
-            .spawn()
-            .expect("spawn localized batch");
-        child
-            .stdin
-            .take()
-            .expect("batch stdin")
-            .write_all(b"echo.\r\n")
-            .expect("answer pause prompt");
-        let output = child.wait_with_output().expect("wait for localized batch");
-        let _ = fs::remove_dir_all(&test_dir);
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(
-            output.status.code(),
-            Some(1),
-            "unexpected batch result: stdout={stdout:?}, stderr={stderr:?}"
-        );
-        assert!(stderr.is_empty(), "unexpected stderr: {stderr:?}");
-        assert!(
-            stdout.contains("安装文件不完整"),
-            "missing Chinese prompt in stdout: {stdout:?}"
-        );
-        assert!(
-            stdout.contains("SMAPI.Installer.dll"),
-            "missing missing-file path in stdout: {stdout:?}"
-        );
-    }
-
-    #[test]
-    fn cached_archive_is_extracted_and_reused_without_downloading() {
-        let temp = TempDir::new("cache-reuse");
+    fn archive_is_extracted_into_lmmmanager_as_pure_original_folder() {
+        let temp = TempDir::new("extract-into-manager");
+        let archive_path = temp.0.join("SMAPI-installer.zip");
+        write_fake_archive(&archive_path, "9.9.9");
         let base = temp.0.join(MANAGER_DIR_NAME);
         fs::create_dir_all(&base).expect("create manager dir");
-        write_fake_archive(&base.join("SMAPI-9.9.9-installer.zip"), "9.9.9");
 
-        let (sender, _receiver) = mpsc::channel();
-        let prepared = prepare_installer(&sender, &base).expect("prepare cached archive");
+        let prepared = install_archive_into_cache(&archive_path, &base, "9.9.9")
+            .expect("extract into LMManager");
+        let expected_dir = base.join("SMAPI 9.9.9 installer");
         assert_eq!(prepared.version, "9.9.9");
+        assert_eq!(prepared.script, expected_dir.join(installer_script_name()));
         assert_eq!(
-            prepared
-                .script
-                .parent()
-                .and_then(|dir| dir.file_name())
-                .and_then(|name| name.to_str()),
-            Some("SMAPI-9.9.9")
+            fs::read_to_string(&prepared.script).expect("read original script"),
+            "echo installer"
         );
-        assert!(prepared.script.is_file());
-        assert!(base.join("SMAPI-9.9.9").is_dir());
-        let script_text =
-            fs::read_to_string(&prepared.script).expect("read localized cached script");
-        #[cfg(target_os = "windows")]
-        assert!(script_text.contains("install on Windows.ps1"));
-        #[cfg(target_os = "macos")]
-        assert!(script_text.contains("internal/macOS/SMAPI.Installer"));
-        #[cfg(all(unix, not(target_os = "macos")))]
-        assert!(script_text.contains("./internal/linux/SMAPI.Installer"));
-        let remaining_work_entries = fs::read_dir(base.join(WORK_DIR_NAME))
-            .map(|entries| entries.count())
-            .unwrap_or(0);
-        assert_eq!(remaining_work_entries, 0);
 
-        // 已解压缓存命中时既不访问网络，也不需要再发送进度事件。
+        let entries = fs::read_dir(&base)
+            .expect("read manager dir")
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, [std::ffi::OsString::from("SMAPI 9.9.9 installer")]);
+        assert!(!base.join("install on Windows.ps1").exists());
+        assert!(!base.join("使用说明.txt").exists());
+        assert!(!base.join(".work").exists());
+        assert!(!base.join("SMAPI-9.9.9-installer.zip").exists());
+    }
+
+    #[test]
+    fn cached_original_installer_is_reused_without_downloading() {
+        let temp = TempDir::new("cache-reuse");
+        let base = temp.0.join(MANAGER_DIR_NAME);
+        let folder = base.join("SMAPI 9.9.9 installer");
+        fs::create_dir_all(&folder).expect("create cached original folder");
+        let script = folder.join(installer_script_name());
+        fs::write(&script, "original script content").expect("write cached script");
+
+        // 关闭接收端：如果流程尝试联网或发送进度事件，就会失败；能返回即说明直接复用了本地缓存。
         let (closed_sender, closed_receiver) = mpsc::channel();
         drop(closed_receiver);
-        let reused =
-            prepare_installer(&closed_sender, &base).expect("reuse already extracted installer");
-        assert_eq!(reused, prepared);
+        let prepared =
+            prepare_installer(&closed_sender, &base).expect("reuse cached original installer");
+        assert_eq!(prepared.version, "9.9.9");
+        assert_eq!(prepared.script, script);
+        assert_eq!(
+            fs::read_to_string(&prepared.script).expect("read cached script"),
+            "original script content"
+        );
     }
 
     #[test]
@@ -1029,29 +820,32 @@ mod tests {
         let temp = TempDir::new("cache-version");
         let base = temp.0.join(MANAGER_DIR_NAME);
         for version in ["4.5.2", "4.10.0"] {
-            let dir = base.join(format!("SMAPI-{version}"));
+            let dir = base.join(format!("SMAPI {version} installer"));
             fs::create_dir_all(&dir).expect("create cached version dir");
             fs::write(dir.join(installer_script_name()), b"cached").expect("write script");
         }
-        let cached = find_extracted_cache(&base).expect("find cached installer");
-        assert_eq!(cached.version, "4.10.0");
+        let cached = find_cached_installer(&base).expect("find cached installer");
+        assert_eq!(cached.version.as_deref(), Some("4.10.0"));
     }
 
     #[test]
-    fn manager_guide_is_created_once_and_not_overwritten() {
-        let temp = TempDir::new("guide");
-        ensure_guide(&temp.0).expect("create guide");
-        let guide_path = temp.0.join(GUIDE_FILE_NAME);
-        let original = fs::read_to_string(&guide_path).expect("read guide");
-        assert!(original.contains("LMManager 使用说明"));
-        assert!(original.contains("输入 1 并按回车：安装 SMAPI"));
-        assert!(original.contains("输入 2 并按回车：卸载 SMAPI"));
+    fn copied_directory_falls_back_when_rename_is_not_possible() {
+        let temp = TempDir::new("copy-dir");
+        let source = temp.0.join("source");
+        let destination = temp.0.join("destination");
+        fs::create_dir_all(source.join("internal")).expect("create source dir");
+        fs::write(source.join("script.sh"), b"script").expect("write script");
+        fs::write(source.join("internal/data.txt"), b"payload").expect("write nested data");
 
-        fs::write(&guide_path, "用户修改后的说明").expect("edit guide");
-        ensure_guide(&temp.0).expect("guide already exists");
+        copy_directory(&source, &destination).expect("copy directory tree");
         assert_eq!(
-            fs::read_to_string(&guide_path).expect("read edited guide"),
-            "用户修改后的说明"
+            fs::read_to_string(destination.join("script.sh")).expect("read copied script"),
+            "script"
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("internal/data.txt"))
+                .expect("read copied nested data"),
+            "payload"
         );
     }
 
@@ -1080,19 +874,20 @@ mod tests {
             script.file_name().and_then(|name| name.to_str()),
             Some(installer_script_name())
         );
-        assert!(base.join(format!("SMAPI-{}", download.version)).is_dir());
-        let localized =
-            fs::read_to_string(&script).expect("read localized official installer script");
+        assert!(
+            base.join(format!("SMAPI {} installer", download.version))
+                .is_dir()
+        );
+        let original =
+            fs::read_to_string(&script).expect("read original official installer script");
+        assert!(!base.join("install on Windows.ps1").exists());
+        assert!(find_cached_installer(&base).is_some());
         #[cfg(target_os = "windows")]
         {
-            assert!(localized.contains("install on Windows.ps1"));
-            let helper = fs::read_to_string(script.with_file_name("install on Windows.ps1"))
-                .expect("read localized PowerShell helper");
-            assert!(helper.contains("SMAPI.Installer.exe"));
-            assert!(helper.contains("安装文件不完整"));
+            assert!(original.contains("installer from inside a zip file"));
         }
         #[cfg(not(target_os = "windows"))]
-        assert!(localized.contains("SMAPI.Installer"));
+        assert!(original.contains("SMAPI.Installer"));
     }
 
     /// 手动验证 Windows 批处理能通过 `cmd /C call` 启动；测试脚本只会写入临时标记文件。

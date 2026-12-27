@@ -208,13 +208,14 @@ enum InstallerPurpose {
 
 impl InstallerPurpose {
     fn completion_message(self, version: &str) -> String {
+        let program = if version.is_empty() || version == "未知" {
+            "SMAPI 安装程序".to_owned()
+        } else {
+            format!("SMAPI {version} 安装程序")
+        };
         match self {
-            Self::Install => {
-                format!("已启动 SMAPI {version} 安装程序，请在窗口中选择安装选项。")
-            }
-            Self::Uninstall => {
-                format!("已启动 SMAPI {version} 安装程序，请在窗口中选择卸载选项。")
-            }
+            Self::Install => format!("已启动 {program}，请在窗口中选择安装选项。"),
+            Self::Uninstall => format!("已启动 {program}，请在窗口中选择卸载选项。"),
         }
     }
 }

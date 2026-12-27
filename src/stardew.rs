@@ -472,7 +472,7 @@ fn parse_reg_query_output(output: &str, value_name: &str) -> Option<String> {
 
 /// 手动设置保存在当前用户的应用配置目录，不影响游戏安装目录。
 pub fn config_file_path() -> Option<PathBuf> {
-    config::directory().map(|directory| directory.join("game_path.txt"))
+    config::manager_file("game_path.txt")
 }
 
 pub fn read_manual_path_from(file: &Path) -> Option<String> {

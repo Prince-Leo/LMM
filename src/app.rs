@@ -12,7 +12,8 @@ use eframe::egui::{
 
 use crate::icons::{self, NavIcon};
 use crate::{
-    browse::BrowseState,
+    browse::{BrowseState, NexusKeySettings},
+    config,
     installer::{self, InstallerEvent, InstallerOutcome, InstallerProgress},
     stardew, theme,
 };
@@ -21,6 +22,7 @@ const PATH_INPUT_ID: &str = "settings_path_input";
 const SAVE_BUTTON_ID: &str = "settings_save_button";
 const REDETECT_BUTTON_ID: &str = "settings_redetect_button";
 const SMAPI_INSTALL_BUTTON_ID: &str = "settings_smapi_install_button";
+const MANAGE_GO_SETTINGS_BUTTON_ID: &str = "manage_go_settings_button";
 
 const SIDEBAR_GUTTER: f32 = 24.0;
 const BRAND_LOGO_SIZE: f32 = 44.0;
@@ -293,6 +295,7 @@ pub struct LmmApp {
     smapi_watch_from: Option<bool>,
     next_smapi_scan: Option<Instant>,
     browse: BrowseState,
+    nexus_key: NexusKeySettings,
 }
 
 impl Default for LmmApp {
@@ -305,6 +308,7 @@ impl LmmApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::configure(&cc.egui_ctx);
         installer::initialize_manager_directory();
+        config::migrate_legacy_files();
         let config_file = stardew::config_file_path();
         let manual_path = config_file
             .as_deref()
@@ -312,7 +316,7 @@ impl LmmApp {
         let auto_detected =
             stardew::detect_stardew_path().map(|path| path.to_string_lossy().into_owned());
         let mut app = Self::from_paths(config_file, auto_detected, manual_path);
-        app.browse = BrowseState::load_from_disk();
+        app.nexus_key = NexusKeySettings::load_from_disk();
         app
     }
 
@@ -343,6 +347,7 @@ impl LmmApp {
             smapi_watch_from: None,
             next_smapi_scan: None,
             browse: BrowseState::default(),
+            nexus_key: NexusKeySettings::default(),
         };
         app.refresh_smapi();
         app
@@ -847,6 +852,154 @@ impl LmmApp {
         );
     }
 
+    /// 管理页：在游戏目录或 SMAPI 尚未配置时提示前往设置页。
+    fn manage(&self, ui: &mut Ui, rect: Rect) -> bool {
+        let has_game = self
+            .applied_path
+            .as_deref()
+            .map(Path::new)
+            .is_some_and(stardew::looks_like_game_dir);
+        let has_smapi = self.smapi.as_ref().is_some_and(|info| info.installed);
+        if has_game && has_smapi {
+            return false;
+        }
+
+        let painter = ui.painter().clone();
+        painter.circle_filled(
+            pos2(rect.right() - 18.0, rect.top() + 8.0),
+            220.0,
+            Color32::from_rgba_unmultiplied(108, 92, 238, 10),
+        );
+        painter.circle_stroke(
+            pos2(rect.left() + 34.0, rect.bottom() - 28.0),
+            158.0,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(108, 92, 238, 20)),
+        );
+        painter.circle_filled(
+            pos2(rect.left() + 176.0, rect.bottom() - 90.0),
+            5.0,
+            Color32::from_rgba_unmultiplied(108, 92, 238, 34),
+        );
+
+        let compact = rect.height() < 660.0 || rect.width() < 720.0;
+        let side_padding = if rect.width() < 620.0 { 24.0 } else { 40.0 };
+        let top_padding = if compact { 24.0 } else { 40.0 };
+        let width = (rect.width() - side_padding * 2.0)
+            .clamp(360.0, 640.0)
+            .min(rect.width() - 24.0);
+        let container = Rect::from_min_size(
+            pos2(rect.center().x - width / 2.0, rect.top() + top_padding),
+            vec2(width, rect.height() - top_padding - 18.0),
+        );
+        let description = match (has_game, has_smapi) {
+            (false, false) => {
+                "还没有配置星露谷游戏目录，也没有安装 SMAPI。请先前往“设置”页完成基础配置。"
+            }
+            (false, true) => "尚未配置有效的星露谷游戏目录。请先前往“设置”页配置游戏路径。",
+            (true, false) => "已找到游戏目录，但尚未安装 SMAPI。请先前往“设置”页安装 SMAPI。",
+            (true, true) => "",
+        };
+        let mut go_settings = false;
+
+        let _ = ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(container)
+                .layout(Layout::top_down(Align::LEFT)),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.set_width(width);
+                ui.label(
+                    RichText::new("管理")
+                        .font(theme::bold(30.0))
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("管理星露谷的游戏与模组。")
+                        .font(theme::regular(14.0))
+                        .color(theme::TEXT_SECONDARY),
+                );
+                ui.add_space(if compact { 16.0 } else { 22.0 });
+
+                Frame::new()
+                    .fill(theme::CARD_BG)
+                    .stroke(Stroke::new(1.0, theme::CARD_BORDER))
+                    .corner_radius(CornerRadius::same(24))
+                    .inner_margin(Margin::same(if compact { 22 } else { 28 }))
+                    .shadow(Shadow {
+                        offset: [0, 18],
+                        blur: 44,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(50, 58, 104, 22),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
+                            let painter = ui.painter();
+                            painter.rect_filled(
+                                icon_rect,
+                                CornerRadius::same(14),
+                                Color32::from_rgb(240, 238, 255),
+                            );
+                            icons::paint_sparkle(painter, icon_rect.center(), 12.0, theme::ACCENT);
+                            ui.add_space(4.0);
+                            ui.vertical(|ui| {
+                                ui.add_space(1.0);
+                                ui.label(
+                                    RichText::new("请先完成基础配置")
+                                        .font(theme::bold(20.0))
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                                ui.add_space(3.0);
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(description)
+                                            .font(theme::regular(13.0))
+                                            .color(theme::TEXT_SECONDARY),
+                                    )
+                                    .wrap_mode(TextWrapMode::Wrap),
+                                );
+                            });
+                        });
+
+                        ui.add_space(18.0);
+                        config_check_row(
+                            ui,
+                            "星露谷游戏目录",
+                            has_game,
+                            if has_game { "已配置" } else { "未配置" },
+                        );
+                        ui.add_space(8.0);
+                        config_check_row(
+                            ui,
+                            "SMAPI",
+                            has_smapi,
+                            if has_smapi { "已安装" } else { "未安装" },
+                        );
+                        ui.add_space(18.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(ui.available_width(), 42.0),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                if action_button(
+                                    ui,
+                                    Id::unique(MANAGE_GO_SETTINGS_BUTTON_ID),
+                                    "前往设置",
+                                    ButtonKind::Primary,
+                                    true,
+                                ) {
+                                    go_settings = true;
+                                }
+                            },
+                        );
+                    });
+            },
+        );
+        go_settings
+    }
+
     fn home(&self, ui: &mut Ui, rect: Rect) {
         let painter = ui.painter().clone();
         let center = rect.center();
@@ -999,11 +1152,14 @@ impl LmmApp {
                         );
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new("管理星露谷的游戏目录。")
+                            RichText::new("管理游戏目录、SMAPI 与 Nexus 配置。")
                                 .font(theme::regular(14.0))
                                 .color(theme::TEXT_SECONDARY),
                         );
                         ui.add_space(if compact { 12.0 } else { 18.0 });
+
+                        self.nexus_key.show(ui, compact);
+                        ui.add_space(if compact { 10.0 } else { 16.0 });
 
                         settings_card_frame(compact).show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -1341,11 +1497,23 @@ impl LmmApp {
                 let rect = ui.max_rect();
                 match self.current {
                     Page::Home => self.home(ui, rect),
-                    Page::Tour => self.browse.show(ui, rect),
+                    Page::Manage => {
+                        if self.manage(ui, rect) {
+                            self.current = Page::Settings;
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    Page::Tour => {
+                        let key = self.nexus_key.saved_key().map(str::to_owned);
+                        if self.browse.show(ui, rect, key.as_deref()) {
+                            self.current = Page::Settings;
+                            ui.ctx().request_repaint();
+                        }
+                    }
                     Page::Settings => self.settings(ui, rect),
                     _ => {}
                 }
-                // 管理、下载、备份、关于目前保持空白，仅保留背景。
+                // 下载、备份、关于目前保持空白，仅保留背景。
             });
     }
 }
@@ -1381,6 +1549,37 @@ fn status_line(ui: &mut Ui, text: &str, color: Color32) {
     });
 }
 
+fn config_check_row(ui: &mut Ui, label: &str, ready: bool, value: &str) {
+    Frame::new()
+        .fill(theme::FIELD_BG)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 20.0), Sense::hover());
+                let color = if ready {
+                    theme::SUCCESS
+                } else {
+                    theme::WARNING
+                };
+                ui.painter().circle_filled(
+                    pos2(dot_rect.left() + 4.0, dot_rect.center().y),
+                    3.0,
+                    color,
+                );
+                ui.label(
+                    RichText::new(label)
+                        .font(theme::regular(13.0))
+                        .color(theme::TEXT_SECONDARY),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(value).font(theme::bold(13.0)).color(color));
+                });
+            });
+        });
+}
+
 fn progress_bar(ui: &mut Ui, fraction: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
     let radius = CornerRadius::same(3);
@@ -1396,7 +1595,7 @@ fn progress_bar(ui: &mut Ui, fraction: f32) {
     }
 }
 
-fn settings_card_frame(compact: bool) -> Frame {
+pub(crate) fn settings_card_frame(compact: bool) -> Frame {
     Frame::new()
         .fill(theme::CARD_BG)
         .stroke(Stroke::new(1.0, theme::CARD_BORDER))
@@ -1431,7 +1630,13 @@ fn version_tile(ui: &mut Ui, label: &str, value: &str) {
         });
 }
 
-fn pill_badge(ui: &mut Ui, label: &str, foreground: Color32, background: Color32, dot: Color32) {
+pub(crate) fn pill_badge(
+    ui: &mut Ui,
+    label: &str,
+    foreground: Color32,
+    background: Color32,
+    dot: Color32,
+) {
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), theme::regular(12.5), foreground);
@@ -1686,7 +1891,8 @@ mod tests {
         time: f64,
     ) -> Vec<String> {
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120.0, 720.0))),
+            // 使用较高的测试视口，让设置页三张卡片都完整渲染；窗口布局另有截图验证。
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120.0, 1000.0))),
             events,
             time: Some(time),
             ..Default::default()
@@ -1857,7 +2063,7 @@ mod tests {
     }
 
     #[test]
-    fn tour_page_opens_the_nexus_browse_setup_when_no_key_is_saved() {
+    fn tour_page_reminds_user_to_configure_nexus_key_in_settings() {
         let ctx = egui::Context::default();
         theme::configure(&ctx);
         let mut app = LmmApp {
@@ -1866,8 +2072,68 @@ mod tests {
         };
         let texts = run_frame(&ctx, &mut app, Vec::new(), 0.0);
         assert!(texts.iter().any(|text| text == "游览"));
-        assert!(texts.iter().any(|text| text == "连接 Nexus Mods"));
-        assert!(texts.iter().any(|text| text == "保存并加载"));
+        assert!(texts.iter().any(|text| text == "尚未配置 Nexus API Key"));
+        assert!(texts.iter().any(|text| text == "前往设置"));
+        assert!(!texts.iter().any(|text| text == "保存并加载"));
+    }
+
+    #[test]
+    fn manage_page_reminds_for_missing_game_and_smapi_and_opens_settings() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut app = LmmApp {
+            current: Page::Manage,
+            ..LmmApp::default()
+        };
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 0.0);
+        for expected in [
+            "管理",
+            "请先完成基础配置",
+            "星露谷游戏目录",
+            "未配置",
+            "SMAPI",
+            "未安装",
+            "前往设置",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing text {expected:?} in {texts:#?}"
+            );
+        }
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("还没有配置星露谷游戏目录，也没有安装 SMAPI"))
+        );
+
+        let go_settings = ctx
+            .read_response(Id::unique(MANAGE_GO_SETTINGS_BUTTON_ID))
+            .expect("Manage page go-to-settings button")
+            .rect;
+        click_at(&ctx, &mut app, go_settings.center(), 1.0);
+        assert_eq!(app.current_page(), Page::Settings);
+    }
+
+    #[test]
+    fn manage_page_only_asks_for_the_missing_configuration() {
+        let temp = TempDir::new("manage-reminder");
+        let game = make_game_dir(&temp.0.join("game"));
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+
+        let mut no_smapi = LmmApp::from_paths(None, Some(game.clone()), None);
+        no_smapi.current = Page::Manage;
+        let texts = run_frame(&ctx, &mut no_smapi, Vec::new(), 0.0);
+        assert!(texts.iter().any(|text| text == "已配置"));
+        assert!(texts.iter().any(|text| text == "未安装"));
+        assert!(texts.iter().any(|text| text.contains("尚未安装 SMAPI")));
+
+        install_fake_smapi(&game);
+        let mut ready = LmmApp::from_paths(None, Some(game), None);
+        ready.current = Page::Manage;
+        let texts = run_frame(&ctx, &mut ready, Vec::new(), 0.0);
+        assert!(!texts.iter().any(|text| text == "请先完成基础配置"));
+        assert!(!texts.iter().any(|text| text == "前往设置"));
     }
 
     #[test]

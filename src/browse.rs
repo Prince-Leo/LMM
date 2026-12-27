@@ -13,21 +13,19 @@ use eframe::egui::{
 use serde::Deserialize;
 
 use crate::{
-    app::{ButtonKind, action_button},
+    app::{ButtonKind, action_button, pill_badge, settings_card_frame},
     config, icons, theme,
 };
 
 const API_BASE: &str = "https://api.nexusmods.com/v1";
 const STARDEW_DOMAIN: &str = "stardewvalley";
 const KEY_FILE_NAME: &str = "nexus_api_key.txt";
-const KEY_INPUT_ID: &str = "browse_nexus_key_input";
-const SAVE_KEY_BUTTON_ID: &str = "browse_key_save_button";
-const CANCEL_KEY_BUTTON_ID: &str = "browse_key_cancel_button";
-const CLEAR_KEY_BUTTON_ID: &str = "browse_key_clear_button";
 const REFRESH_BUTTON_ID: &str = "browse_refresh_button";
-const KEY_SETTINGS_BUTTON_ID: &str = "browse_key_settings_button";
 const RETRY_BUTTON_ID: &str = "browse_retry_button";
-const ERROR_KEY_BUTTON_ID: &str = "browse_error_key_button";
+const GO_SETTINGS_BUTTON_ID: &str = "browse_go_settings_button";
+const NEXUS_INPUT_ID: &str = "nexus_api_key_input";
+const NEXUS_SAVE_BUTTON_ID: &str = "nexus_api_key_save_button";
+const NEXUS_CLEAR_BUTTON_ID: &str = "nexus_api_key_clear_button";
 
 /// Nexus Mods 的 API Key 管理页面。
 pub const NEXUS_API_KEY_URL: &str = "https://www.nexusmods.com/users/myaccount?tab=api+access";
@@ -115,13 +113,6 @@ struct Failure {
 
 #[derive(Debug)]
 enum BrowseResult {
-    Validated {
-        key: String,
-        account: NexusAccount,
-    },
-    ValidationFailed {
-        message: String,
-    },
     ModsFetched {
         feed: ModFeed,
         mods: Vec<NexusMod>,
@@ -134,7 +125,6 @@ enum BrowseResult {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BrowseLoading {
-    Validating,
     Fetching,
 }
 
@@ -147,20 +137,14 @@ struct BrowseError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BrowseAction {
     None,
-    SaveKey,
-    CancelKey,
-    ClearKey,
-    OpenKeySettings,
+    OpenSettings,
     Refresh,
     Retry,
     SelectFeed(ModFeed),
 }
 
 pub struct BrowseState {
-    api_key: Option<String>,
-    account_name: Option<String>,
-    key_form_open: bool,
-    key_input: String,
+    key: Option<String>,
     feed: ModFeed,
     mods: Vec<NexusMod>,
     loaded_feed: Option<ModFeed>,
@@ -172,10 +156,7 @@ pub struct BrowseState {
 impl Default for BrowseState {
     fn default() -> Self {
         Self {
-            api_key: None,
-            account_name: None,
-            key_form_open: true,
-            key_input: String::new(),
+            key: None,
             feed: ModFeed::LatestAdded,
             mods: Vec::new(),
             loaded_feed: None,
@@ -187,19 +168,11 @@ impl Default for BrowseState {
 }
 
 impl BrowseState {
-    /// 从本机配置读取已保存的 Nexus API Key。
-    pub fn load_from_disk() -> Self {
-        let mut state = Self::default();
-        if let Some(key) = load_saved_key() {
-            state.api_key = Some(key);
-            state.key_form_open = false;
-        }
-        state
-    }
-
-    pub fn show(&mut self, ui: &mut Ui, rect: Rect) {
+    /// 显示游览页。返回 `true` 表示用户点击了“前往设置”。
+    pub fn show(&mut self, ui: &mut Ui, rect: Rect, available_key: Option<&str>) -> bool {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
+        self.update_key(available_key);
         self.maybe_auto_fetch();
         self.paint_background(ui, rect);
 
@@ -233,8 +206,8 @@ impl BrowseState {
                 );
                 ui.add_space(if compact { 16.0 } else { 22.0 });
 
-                if self.key_form_open || self.api_key.is_none() {
-                    let card_width = width.min(640.0);
+                if self.key.is_none() {
+                    let card_width = width.min(620.0);
                     let top = ui.cursor().top();
                     let card_rect = Rect::from_min_size(
                         pos2(rect.center().x - card_width / 2.0, top),
@@ -246,7 +219,7 @@ impl BrowseState {
                             .layout(Layout::top_down(Align::LEFT)),
                         |ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
-                            self.key_form_card(ui, &mut action);
+                            key_required_card(ui, &mut action, compact);
                         },
                     );
                 } else {
@@ -255,7 +228,20 @@ impl BrowseState {
             },
         );
 
-        self.handle_action(action);
+        self.handle_action(action)
+    }
+
+    fn update_key(&mut self, available_key: Option<&str>) {
+        let normalized = available_key.map(clean_key).filter(|key| !key.is_empty());
+        if normalized.as_deref() == self.key.as_deref() {
+            return;
+        }
+        self.key = normalized;
+        self.mods.clear();
+        self.loaded_feed = None;
+        self.loading = None;
+        self.error = None;
+        self.task = None;
     }
 
     fn paint_background(&self, ui: &Ui, rect: Rect) {
@@ -275,202 +261,6 @@ impl BrowseState {
             5.0,
             Color32::from_rgba_unmultiplied(108, 92, 238, 34),
         );
-    }
-
-    fn key_form_card(&mut self, ui: &mut Ui, action: &mut BrowseAction) {
-        let has_saved_key = self.api_key.is_some();
-        let validating = self.loading == Some(BrowseLoading::Validating);
-        let input_id = Id::unique(KEY_INPUT_ID);
-        let focused = ui.memory(|memory| memory.has_focus(input_id));
-
-        Frame::new()
-            .fill(theme::CARD_BG)
-            .stroke(Stroke::new(1.0, theme::CARD_BORDER))
-            .corner_radius(CornerRadius::same(24))
-            .inner_margin(Margin::same(28))
-            .shadow(Shadow {
-                offset: [0, 18],
-                blur: 44,
-                spread: 0,
-                color: Color32::from_rgba_unmultiplied(50, 58, 104, 22),
-            })
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
-                    let painter = ui.painter();
-                    painter.rect_filled(
-                        icon_rect,
-                        CornerRadius::same(14),
-                        Color32::from_rgb(240, 238, 255),
-                    );
-                    icons::paint_sparkle(painter, icon_rect.center(), 12.0, theme::ACCENT);
-                    ui.add_space(4.0);
-                    ui.vertical(|ui| {
-                        ui.add_space(1.0);
-                        ui.label(
-                            RichText::new(if has_saved_key {
-                                "更换 Nexus API Key"
-                            } else {
-                                "连接 Nexus Mods"
-                            })
-                            .font(theme::bold(20.0))
-                            .color(theme::TEXT_PRIMARY),
-                        );
-                        ui.add_space(3.0);
-                        ui.add(
-                            Label::new(
-                                RichText::new(if validating {
-                                    "正在验证 API Key，请稍候…"
-                                } else if has_saved_key {
-                                    "输入新的 API Key，验证后会替换当前密钥并刷新列表。"
-                                } else {
-                                    "输入你的 Nexus Mods API Key，即可在游览页浏览星露谷模组。"
-                                })
-                                .font(theme::regular(13.0))
-                                .color(if validating {
-                                    theme::ACCENT
-                                } else {
-                                    theme::TEXT_SECONDARY
-                                }),
-                            )
-                            .wrap_mode(TextWrapMode::Wrap),
-                        );
-                    });
-                });
-
-                ui.add_space(18.0);
-                ui.label(
-                    RichText::new("Nexus API Key")
-                        .font(theme::bold(13.0))
-                        .color(theme::TEXT_SECONDARY),
-                );
-                ui.add_space(7.0);
-                Frame::new()
-                    .fill(if focused {
-                        theme::CARD_BG
-                    } else {
-                        theme::FIELD_BG
-                    })
-                    .stroke(Stroke::new(
-                        if focused { 1.5 } else { 1.0 },
-                        if focused {
-                            theme::ACCENT
-                        } else {
-                            theme::FIELD_BORDER
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::symmetric(14, 11))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        let response = ui.add(
-                            TextEdit::singleline(&mut self.key_input)
-                                .id(input_id)
-                                .password(true)
-                                .frame(Frame::NONE)
-                                .font(theme::regular(15.0))
-                                .text_color(theme::TEXT_PRIMARY)
-                                .hint_text(
-                                    RichText::new("粘贴 Nexus Mods API Key")
-                                        .font(theme::regular(15.0))
-                                        .color(theme::TEXT_MUTED),
-                                )
-                                .margin(Margin::ZERO)
-                                .desired_width(f32::INFINITY)
-                                .align(Align2::LEFT_CENTER)
-                                .char_limit(512),
-                        );
-                        if response.changed() {
-                            self.error = None;
-                        }
-                        let enter_pressed = ui.input(|input| input.key_pressed(Key::Enter));
-                        if enter_pressed
-                            && (response.has_focus() || response.lost_focus())
-                            && !clean_key(&self.key_input).is_empty()
-                            && self.task.is_none()
-                        {
-                            *action = BrowseAction::SaveKey;
-                        }
-                    });
-
-                ui.add_space(9.0);
-                ui.horizontal_wrapped(|ui| {
-                    if link_label(ui, "获取 Nexus API Key ↗", theme::ACCENT) {
-                        ui.ctx().open_url(OpenUrl::new_tab(NEXUS_API_KEY_URL));
-                    }
-                    ui.label(
-                        RichText::new(
-                            "API Key 只保存在本机用户配置目录，用来向 Nexus Mods 验证身份。",
-                        )
-                        .font(theme::regular(12.5))
-                        .color(theme::TEXT_MUTED),
-                    );
-                });
-
-                if let Some(error) = &self.error {
-                    ui.add_space(10.0);
-                    status_line(ui, &error.message, theme::DANGER);
-                }
-                if let Some(failure) = &self.error
-                    && failure.authentication
-                {
-                    ui.add_space(6.0);
-                    ui.add(
-                        Label::new(
-                            RichText::new("请确认 API Key 有效，并且账户可以访问 Nexus Mods API。")
-                                .font(theme::regular(12.5))
-                                .color(theme::TEXT_SECONDARY),
-                        )
-                        .wrap_mode(TextWrapMode::Wrap),
-                    );
-                }
-
-                ui.add_space(16.0);
-                let save_enabled =
-                    !clean_key(&self.key_input).is_empty() && !validating && self.task.is_none();
-                ui.allocate_ui_with_layout(
-                    vec2(ui.available_width(), 42.0),
-                    Layout::right_to_left(Align::Center),
-                    |ui| {
-                        if action_button(
-                            ui,
-                            Id::unique(SAVE_KEY_BUTTON_ID),
-                            if has_saved_key {
-                                "保存并验证"
-                            } else {
-                                "保存并加载"
-                            },
-                            ButtonKind::Primary,
-                            save_enabled,
-                        ) {
-                            *action = BrowseAction::SaveKey;
-                        }
-                        if has_saved_key
-                            && action_button(
-                                ui,
-                                Id::unique(CANCEL_KEY_BUTTON_ID),
-                                "取消",
-                                ButtonKind::Secondary,
-                                self.task.is_none(),
-                            )
-                        {
-                            *action = BrowseAction::CancelKey;
-                        }
-                        if has_saved_key
-                            && action_button(
-                                ui,
-                                Id::unique(CLEAR_KEY_BUTTON_ID),
-                                "清除 API Key",
-                                ButtonKind::Secondary,
-                                self.task.is_none(),
-                            )
-                        {
-                            *action = BrowseAction::ClearKey;
-                        }
-                    },
-                );
-            });
     }
 
     fn mod_browser(&mut self, ui: &mut Ui, compact: bool, action: &mut BrowseAction) {
@@ -493,14 +283,11 @@ impl BrowseState {
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if small_button(ui, Id::unique(KEY_SETTINGS_BUTTON_ID), "Key 设置", !busy) {
-                        *action = BrowseAction::OpenKeySettings;
-                    }
                     if small_button(
                         ui,
                         Id::unique(REFRESH_BUTTON_ID),
                         "刷新",
-                        !busy && self.api_key.is_some(),
+                        !busy && self.key.is_some(),
                     ) {
                         *action = BrowseAction::Refresh;
                     }
@@ -510,22 +297,12 @@ impl BrowseState {
 
         ui.add_space(10.0);
         if self.loading == Some(BrowseLoading::Fetching) {
-            let message = if let Some(account) = &self.account_name {
-                format!("正在从 Nexus Mods 加载模组（{account}）…")
-            } else {
-                "正在从 Nexus Mods 加载模组…".to_owned()
-            };
-            status_line(ui, &message, theme::ACCENT);
+            status_line(ui, "正在从 Nexus Mods 加载模组…", theme::ACCENT);
         } else if let Some(loaded_feed) = self.loaded_feed {
-            let source = match self.account_name.as_deref() {
-                Some(account) => format!("已连接 Nexus 用户 {account}"),
-                None => "已连接 Nexus Mods".to_owned(),
-            };
             status_line(
                 ui,
                 &format!(
-                    "{} · {} 共 {} 个模组",
-                    source,
+                    "已连接 Nexus Mods · {} 共 {} 个模组",
                     loaded_feed.label(),
                     self.mods.len()
                 ),
@@ -539,7 +316,7 @@ impl BrowseState {
             return;
         }
         if let Some(error) = &self.error {
-            error_card(ui, &error.message, action, compact);
+            error_card(ui, &error.message, error.authentication, action, compact);
             return;
         }
         if self.loaded_feed != Some(self.feed) {
@@ -590,8 +367,7 @@ impl BrowseState {
     }
 
     fn maybe_auto_fetch(&mut self) {
-        if self.api_key.is_some()
-            && !self.key_form_open
+        if self.key.is_some()
             && self.task.is_none()
             && self.loading.is_none()
             && self.error.is_none()
@@ -602,34 +378,11 @@ impl BrowseState {
         }
     }
 
-    fn start_validate_key(&mut self) {
-        if self.task.is_some() {
-            return;
-        }
-        let key = clean_key(&self.key_input);
-        if key.is_empty() {
-            return;
-        }
-        self.error = None;
-        self.loading = Some(BrowseLoading::Validating);
-        let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
-            let result = match validate_api_key(&key) {
-                Ok(account) => BrowseResult::Validated { key, account },
-                Err(failure) => BrowseResult::ValidationFailed {
-                    message: failure.message,
-                },
-            };
-            let _ = sender.send(result);
-        });
-        self.task = Some(receiver);
-    }
-
     fn start_fetch(&mut self, feed: ModFeed) {
         if self.task.is_some() {
             return;
         }
-        let Some(key) = self.api_key.clone() else {
+        let Some(key) = self.key.clone() else {
             return;
         };
         self.error = None;
@@ -650,33 +403,6 @@ impl BrowseState {
 
     fn handle_result(&mut self, result: BrowseResult) {
         match result {
-            BrowseResult::Validated { key, account } => {
-                if let Err(error) = save_api_key(&key) {
-                    self.loading = None;
-                    self.error = Some(BrowseError {
-                        message: error,
-                        authentication: false,
-                    });
-                    return;
-                }
-                self.api_key = Some(key);
-                self.account_name = account.name.filter(|name| !name.trim().is_empty());
-                self.key_input.clear();
-                self.key_form_open = false;
-                self.mods.clear();
-                self.loaded_feed = None;
-                self.error = None;
-                self.loading = None;
-                let feed = self.feed;
-                self.start_fetch(feed);
-            }
-            BrowseResult::ValidationFailed { message } => {
-                self.loading = None;
-                self.error = Some(BrowseError {
-                    message,
-                    authentication: true,
-                });
-            }
             BrowseResult::ModsFetched { feed, mods } => {
                 self.loading = None;
                 self.mods = mods;
@@ -692,79 +418,335 @@ impl BrowseState {
                     message,
                     authentication,
                 });
-                if authentication {
-                    self.api_key = None;
-                    self.account_name = None;
-                    self.key_form_open = true;
-                    self.key_input.clear();
-                    let _ = clear_saved_key();
-                }
             }
         }
     }
 
-    fn handle_action(&mut self, action: BrowseAction) {
+    fn handle_action(&mut self, action: BrowseAction) -> bool {
         match action {
-            BrowseAction::SaveKey => self.start_validate_key(),
-            BrowseAction::CancelKey => {
-                if self.api_key.is_some() && self.task.is_none() {
-                    self.key_form_open = false;
-                    self.key_input.clear();
-                    self.error = None;
-                }
-            }
-            BrowseAction::ClearKey => {
-                if self.task.is_some() {
-                    return;
-                }
-                match clear_saved_key() {
-                    Ok(()) => {
-                        self.api_key = None;
-                        self.account_name = None;
-                        self.key_form_open = true;
-                        self.key_input.clear();
-                        self.mods.clear();
-                        self.loaded_feed = None;
-                        self.loading = None;
-                        self.error = None;
-                    }
-                    Err(error) => {
-                        self.error = Some(BrowseError {
-                            message: error,
-                            authentication: false,
-                        });
-                    }
-                }
-            }
-            BrowseAction::OpenKeySettings => {
-                if self.task.is_none() {
-                    self.key_form_open = true;
-                    self.key_input.clear();
-                    self.error = None;
-                }
-            }
+            BrowseAction::OpenSettings => return true,
             BrowseAction::Refresh => {
                 let feed = self.feed;
                 self.start_fetch(feed);
             }
             BrowseAction::Retry => {
-                if self.api_key.is_some() {
-                    let feed = self.feed;
-                    self.start_fetch(feed);
-                } else {
-                    self.start_validate_key();
-                }
+                let feed = self.feed;
+                self.start_fetch(feed);
             }
             BrowseAction::SelectFeed(feed) => {
                 if self.task.is_some() {
-                    return;
+                    return false;
                 }
                 self.feed = feed;
                 self.error = None;
-                self.key_form_open = false;
                 self.start_fetch(feed);
             }
             BrowseAction::None => {}
+        }
+        false
+    }
+}
+
+#[derive(Debug)]
+enum KeyValidationResult {
+    Valid { key: String },
+    Invalid { message: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NexusKeyAction {
+    None,
+    Save,
+    Clear,
+}
+
+/// 设置页中的 Nexus Mods API Key 配置卡片。
+#[derive(Default)]
+pub struct NexusKeySettings {
+    saved: Option<String>,
+    input: String,
+    loading: bool,
+    error: Option<String>,
+    notice: Option<String>,
+    task: Option<Receiver<KeyValidationResult>>,
+}
+
+impl NexusKeySettings {
+    pub fn load_from_disk() -> Self {
+        Self {
+            saved: load_saved_key(),
+            ..Self::default()
+        }
+    }
+
+    pub fn saved_key(&self) -> Option<&str> {
+        self.saved.as_deref()
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, compact: bool) {
+        let ctx = ui.ctx().clone();
+        self.poll(&ctx);
+
+        let has_saved_key = self.saved.is_some();
+        let loading = self.loading;
+        let input_id = Id::unique(NEXUS_INPUT_ID);
+        let focused = ui.memory(|memory| memory.has_focus(input_id));
+        let badge = if has_saved_key {
+            (
+                "已配置",
+                theme::SUCCESS,
+                Color32::from_rgb(232, 247, 241),
+                Color32::from_rgb(34, 166, 123),
+            )
+        } else {
+            (
+                "未配置",
+                Color32::from_rgb(166, 98, 18),
+                Color32::from_rgb(255, 243, 224),
+                Color32::from_rgb(221, 152, 58),
+            )
+        };
+        let caption = if loading {
+            "正在验证 API Key，请稍候…"
+        } else if has_saved_key {
+            "已配置，可在游览页浏览星露谷模组。"
+        } else {
+            "未配置，请在这里填写后才能在游览页加载模组。"
+        };
+        let mut action = NexusKeyAction::None;
+
+        settings_card_frame(compact).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
+                let painter = ui.painter();
+                painter.rect_filled(
+                    icon_rect,
+                    CornerRadius::same(12),
+                    Color32::from_rgb(240, 238, 255),
+                );
+                icons::paint_sparkle(painter, icon_rect.center(), 11.0, theme::ACCENT);
+                ui.add_space(2.0);
+                ui.vertical(|ui| {
+                    ui.add_space(1.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Nexus Mods API Key")
+                                .font(theme::bold(18.0))
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        let (label, foreground, background, dot) = badge;
+                        pill_badge(ui, label, foreground, background, dot);
+                    });
+                    ui.add_space(2.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new(caption)
+                                .font(theme::regular(12.5))
+                                .color(if loading {
+                                    theme::ACCENT
+                                } else {
+                                    theme::TEXT_SECONDARY
+                                }),
+                        )
+                        .wrap_mode(TextWrapMode::Wrap),
+                    );
+                });
+            });
+
+            ui.add_space(if compact { 12.0 } else { 14.0 });
+            Frame::new()
+                .fill(if focused {
+                    theme::CARD_BG
+                } else {
+                    theme::FIELD_BG
+                })
+                .stroke(Stroke::new(
+                    if focused { 1.5 } else { 1.0 },
+                    if focused {
+                        theme::ACCENT
+                    } else {
+                        theme::FIELD_BORDER
+                    },
+                ))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(14, 11))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let response = ui.add(
+                        TextEdit::singleline(&mut self.input)
+                            .id(input_id)
+                            .password(true)
+                            .frame(Frame::NONE)
+                            .font(theme::regular(15.0))
+                            .text_color(theme::TEXT_PRIMARY)
+                            .hint_text(
+                                RichText::new("粘贴 Nexus Mods API Key")
+                                    .font(theme::regular(15.0))
+                                    .color(theme::TEXT_MUTED),
+                            )
+                            .margin(Margin::ZERO)
+                            .desired_width(f32::INFINITY)
+                            .align(Align2::LEFT_CENTER)
+                            .char_limit(512),
+                    );
+                    if response.changed() {
+                        self.error = None;
+                        self.notice = None;
+                    }
+                    let enter_pressed = ui.input(|input| input.key_pressed(Key::Enter));
+                    if enter_pressed
+                        && (response.has_focus() || response.lost_focus())
+                        && !clean_key(&self.input).is_empty()
+                        && !self.loading
+                        && self.task.is_none()
+                    {
+                        action = NexusKeyAction::Save;
+                    }
+                });
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if link_label(ui, "获取 Nexus API Key ↗", theme::ACCENT) {
+                    ui.ctx().open_url(OpenUrl::new_tab(NEXUS_API_KEY_URL));
+                }
+                ui.add(
+                    Label::new(
+                        RichText::new(
+                            "密钥保存在 文档\\LMManager\\nexus_api_key.txt，仅用于访问 Nexus Mods API。",
+                        )
+                        .font(theme::regular(12.5))
+                        .color(theme::TEXT_MUTED),
+                    )
+                    .wrap_mode(TextWrapMode::Wrap),
+                );
+            });
+
+            if let Some(error) = &self.error {
+                ui.add_space(8.0);
+                status_line(ui, error, theme::DANGER);
+            }
+            if let Some(notice) = &self.notice {
+                ui.add_space(8.0);
+                status_line(ui, notice, theme::SUCCESS);
+            }
+
+            ui.add_space(if compact { 12.0 } else { 14.0 });
+            let save_enabled =
+                !clean_key(&self.input).is_empty() && !loading && self.task.is_none();
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 42.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    if action_button(
+                        ui,
+                        Id::unique(NEXUS_SAVE_BUTTON_ID),
+                        "保存并验证",
+                        ButtonKind::Primary,
+                        save_enabled,
+                    ) {
+                        action = NexusKeyAction::Save;
+                    }
+                    if has_saved_key
+                        && action_button(
+                            ui,
+                            Id::unique(NEXUS_CLEAR_BUTTON_ID),
+                            "清除 Key",
+                            ButtonKind::Secondary,
+                            !loading && self.task.is_none(),
+                        )
+                    {
+                        action = NexusKeyAction::Clear;
+                    }
+                },
+            );
+        });
+
+        match action {
+            NexusKeyAction::Save => self.start_validate(),
+            NexusKeyAction::Clear => self.clear_key(),
+            NexusKeyAction::None => {}
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        let Some(task) = self.task.as_ref() else {
+            return;
+        };
+        match task.try_recv() {
+            Ok(result) => {
+                self.task = None;
+                self.loading = false;
+                match result {
+                    KeyValidationResult::Valid { key } => match save_api_key(&key) {
+                        Ok(()) => {
+                            self.saved = Some(key);
+                            self.input.clear();
+                            self.error = None;
+                            self.notice = Some("API Key 已验证并保存到 LMManager。".to_owned());
+                        }
+                        Err(error) => {
+                            self.error = Some(error);
+                            self.notice = None;
+                        }
+                    },
+                    KeyValidationResult::Invalid { message } => {
+                        self.error = Some(message);
+                        self.notice = None;
+                    }
+                }
+            }
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.task = None;
+                self.loading = false;
+                self.error = Some("API Key 验证请求意外中断，请重试。".to_owned());
+                self.notice = None;
+            }
+        }
+    }
+
+    fn start_validate(&mut self) {
+        if self.loading || self.task.is_some() {
+            return;
+        }
+        let key = clean_key(&self.input);
+        if key.is_empty() {
+            return;
+        }
+        self.error = None;
+        self.notice = None;
+        self.loading = true;
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = match validate_api_key(&key) {
+                Ok(_) => KeyValidationResult::Valid { key },
+                Err(failure) => KeyValidationResult::Invalid {
+                    message: failure.message,
+                },
+            };
+            let _ = sender.send(result);
+        });
+        self.task = Some(receiver);
+    }
+
+    fn clear_key(&mut self) {
+        if self.loading || self.task.is_some() {
+            return;
+        }
+        match clear_saved_key() {
+            Ok(()) => {
+                self.saved = None;
+                self.input.clear();
+                self.error = None;
+                self.notice = Some("已清除 API Key。".to_owned());
+            }
+            Err(error) => {
+                self.error = Some(error);
+                self.notice = None;
+            }
         }
     }
 }
@@ -783,7 +765,7 @@ fn clean_key(raw: &str) -> String {
 }
 
 fn key_file_path() -> Option<PathBuf> {
-    config::directory().map(|directory| directory.join(KEY_FILE_NAME))
+    config::manager_file(KEY_FILE_NAME)
 }
 
 fn load_saved_key() -> Option<String> {
@@ -1130,6 +1112,55 @@ fn state_card_frame() -> Frame {
         })
 }
 
+fn key_required_card(ui: &mut Ui, action: &mut BrowseAction, compact: bool) {
+    state_card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.add_space(if compact { 6.0 } else { 12.0 });
+        ui.vertical_centered(|ui| {
+            let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(
+                icon_rect,
+                CornerRadius::same(14),
+                Color32::from_rgb(240, 238, 255),
+            );
+            icons::paint_sparkle(painter, icon_rect.center(), 12.5, theme::ACCENT);
+            ui.add_space(14.0);
+            ui.label(
+                RichText::new("尚未配置 Nexus API Key")
+                    .font(theme::bold(20.0))
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.add_space(8.0);
+            ui.add(
+                Label::new(
+                    RichText::new("请先前往“设置”页配置 Nexus API Key，然后再回来浏览星露谷模组。")
+                        .font(theme::regular(14.0))
+                        .color(theme::TEXT_SECONDARY),
+                )
+                .wrap_mode(TextWrapMode::Wrap),
+            );
+            ui.add_space(18.0);
+            ui.allocate_ui_with_layout(
+                vec2(120.0, 42.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    if action_button(
+                        ui,
+                        Id::unique(GO_SETTINGS_BUTTON_ID),
+                        "前往设置",
+                        ButtonKind::Primary,
+                        true,
+                    ) {
+                        *action = BrowseAction::OpenSettings;
+                    }
+                },
+            );
+        });
+        ui.add_space(if compact { 10.0 } else { 16.0 });
+    });
+}
+
 fn loading_card(ui: &mut Ui, compact: bool) {
     state_card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1175,7 +1206,13 @@ fn empty_card(ui: &mut Ui, message: &str) {
     });
 }
 
-fn error_card(ui: &mut Ui, message: &str, action: &mut BrowseAction, compact: bool) {
+fn error_card(
+    ui: &mut Ui,
+    message: &str,
+    authentication: bool,
+    action: &mut BrowseAction,
+    compact: bool,
+) {
     state_card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.add_space(4.0);
@@ -1194,27 +1231,45 @@ fn error_card(ui: &mut Ui, message: &str, action: &mut BrowseAction, compact: bo
             .wrap_mode(TextWrapMode::Wrap),
         );
         ui.add_space(if compact { 14.0 } else { 18.0 });
+        let (primary_label, primary_action, primary_id) = if authentication {
+            (
+                "前往设置",
+                BrowseAction::OpenSettings,
+                GO_SETTINGS_BUTTON_ID,
+            )
+        } else {
+            ("重试", BrowseAction::Retry, RETRY_BUTTON_ID)
+        };
+        let (secondary_label, secondary_action, secondary_id) = if authentication {
+            ("重试", BrowseAction::Retry, RETRY_BUTTON_ID)
+        } else {
+            (
+                "前往设置",
+                BrowseAction::OpenSettings,
+                GO_SETTINGS_BUTTON_ID,
+            )
+        };
         ui.allocate_ui_with_layout(
             vec2(ui.available_width(), 42.0),
             Layout::right_to_left(Align::Center),
             |ui| {
                 if action_button(
                     ui,
-                    Id::unique(RETRY_BUTTON_ID),
-                    "重试",
+                    Id::unique(primary_id),
+                    primary_label,
                     ButtonKind::Primary,
                     true,
                 ) {
-                    *action = BrowseAction::Retry;
+                    *action = primary_action;
                 }
                 if action_button(
                     ui,
-                    Id::unique(ERROR_KEY_BUTTON_ID),
-                    "Key 设置",
+                    Id::unique(secondary_id),
+                    secondary_label,
                     ButtonKind::Secondary,
                     true,
                 ) {
-                    *action = BrowseAction::OpenKeySettings;
+                    *action = secondary_action;
                 }
             },
         );
@@ -1405,17 +1460,22 @@ mod tests {
         ]"#
     }
 
-    fn run_browse_frame(ctx: &egui::Context, state: &mut BrowseState) -> Vec<String> {
+    fn run_browse_frame(
+        ctx: &egui::Context,
+        state: &mut BrowseState,
+        key: Option<&str>,
+    ) -> (Vec<String>, bool) {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120.0, 720.0))),
             events: Vec::<Event>::new(),
             ..Default::default()
         };
+        let mut open_settings = false;
         let output = ctx.run_ui(input, |ui| {
             egui::CentralPanel::default()
                 .frame(Frame::NONE.fill(theme::CONTENT_BG))
                 .show(ui, |ui| {
-                    state.show(ui, ui.max_rect());
+                    open_settings = state.show(ui, ui.max_rect(), key);
                 });
         });
         let mut texts = Vec::new();
@@ -1423,7 +1483,7 @@ mod tests {
             collect_texts(&clipped.shape, &mut texts);
         }
         output.drop_without_applying_deltas();
-        texts
+        (texts, open_settings)
     }
 
     fn collect_texts(shape: &egui::Shape, texts: &mut Vec<String>) {
@@ -1507,25 +1567,30 @@ mod tests {
     }
 
     #[test]
-    fn setup_screen_asks_for_api_key_when_none_is_configured() {
+    fn missing_key_reminds_user_to_open_settings() {
         let ctx = egui::Context::default();
         theme::configure(&ctx);
         let mut state = BrowseState::default();
-        let texts = run_browse_frame(&ctx, &mut state);
+        let (texts, open_settings) = run_browse_frame(&ctx, &mut state, None);
         for expected in [
             "游览",
-            "连接 Nexus Mods",
-            "Nexus API Key",
-            "保存并加载",
-            "获取 Nexus API Key ↗",
+            "尚未配置 Nexus API Key",
+            "请先前往“设置”页配置 Nexus API Key，然后再回来浏览星露谷模组。",
+            "前往设置",
         ] {
             assert!(
                 texts.iter().any(|text| text == expected),
                 "missing text {expected:?} in {texts:#?}"
             );
         }
-        assert!(ctx.read_response(Id::unique(KEY_INPUT_ID)).is_some());
-        assert!(ctx.read_response(Id::unique(SAVE_KEY_BUTTON_ID)).is_some());
+        assert!(!open_settings);
+        assert!(!texts.iter().any(|text| text == "保存并加载"));
+        assert!(!texts.iter().any(|text| text == "Nexus API Key"));
+        assert!(
+            ctx.read_response(Id::unique(GO_SETTINGS_BUTTON_ID))
+                .is_some()
+        );
+        assert!(state.handle_action(BrowseAction::OpenSettings));
     }
 
     #[test]
@@ -1534,10 +1599,7 @@ mod tests {
         theme::configure(&ctx);
         let mods: Vec<NexusMod> = serde_json::from_str(sample_mods_json()).expect("parse mods");
         let mut state = BrowseState {
-            api_key: Some("test-key".to_owned()),
-            account_name: Some("TestUser".to_owned()),
-            key_form_open: false,
-            key_input: String::new(),
+            key: Some("test-key".to_owned()),
             feed: ModFeed::LatestAdded,
             mods,
             loaded_feed: Some(ModFeed::LatestAdded),
@@ -1545,7 +1607,7 @@ mod tests {
             error: None,
             task: None,
         };
-        let texts = run_browse_frame(&ctx, &mut state);
+        let (texts, open_settings) = run_browse_frame(&ctx, &mut state, Some("test-key"));
         for expected in [
             "Content Patcher",
             "Stardew Valley Expanded",
@@ -1557,8 +1619,7 @@ mod tests {
             "在 Nexus 查看 ↗",
             "最新发布",
             "刷新",
-            "Key 设置",
-            "已连接 Nexus 用户 TestUser · 最新发布 共 2 个模组",
+            "已连接 Nexus Mods · 最新发布 共 2 个模组",
         ] {
             assert!(
                 texts
@@ -1567,9 +1628,56 @@ mod tests {
                 "missing text {expected:?} in {texts:#?}"
             );
         }
+        assert!(!open_settings);
+        assert!(!texts.iter().any(|text| text == "Key 设置"));
         assert!(ctx.read_response(Id::unique(REFRESH_BUTTON_ID)).is_some());
+    }
+
+    #[test]
+    fn settings_key_card_shows_saved_state_and_controls() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut settings = NexusKeySettings {
+            saved: Some("saved-test-key".to_owned()),
+            ..NexusKeySettings::default()
+        };
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120.0, 720.0))),
+            events: Vec::<Event>::new(),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE.fill(theme::CONTENT_BG))
+                .show(ui, |ui| {
+                    settings.show(ui, false);
+                });
+        });
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_texts(&clipped.shape, &mut texts);
+        }
+        output.drop_without_applying_deltas();
+        for expected in [
+            "Nexus Mods API Key",
+            "已配置",
+            "已配置，可在游览页浏览星露谷模组。",
+            "保存并验证",
+            "清除 Key",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing text {expected:?} in {texts:#?}"
+            );
+        }
+        assert!(texts.iter().any(|text| text.contains("LMManager")));
+        assert!(ctx.read_response(Id::unique(NEXUS_INPUT_ID)).is_some());
         assert!(
-            ctx.read_response(Id::unique(KEY_SETTINGS_BUTTON_ID))
+            ctx.read_response(Id::unique(NEXUS_SAVE_BUTTON_ID))
+                .is_some()
+        );
+        assert!(
+            ctx.read_response(Id::unique(NEXUS_CLEAR_BUTTON_ID))
                 .is_some()
         );
     }

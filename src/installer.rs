@@ -7,13 +7,14 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use crate::config;
+
 /// SMAPI 官方下载页面；压缩包链接从该页面动态解析，避免写死版本号。
 pub const OFFICIAL_DOWNLOAD_PAGE: &str = "https://smapi.io/";
 const RELEASE_PREFIX: &str = "https://github.com/Pathoschild/SMAPI/releases/download/";
 const INSTALLER_FILE_PREFIX: &str = "SMAPI-";
 const INSTALLER_FILE_SUFFIX: &str = "-installer.zip";
 const STALE_INSTALLER_AGE: Duration = Duration::from_secs(24 * 60 * 60);
-const MANAGER_DIR_NAME: &str = "LMManager";
 const STAGING_DIR_NAME: &str = "smapi-staging";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +63,7 @@ pub fn spawn_smapi_installer() -> Receiver<InstallerEvent> {
 
 /// 在用户文档文件夹创建 `LMManager`，并清理上次异常退出遗留的临时下载目录。
 pub fn initialize_manager_directory() {
-    let _ = ensure_manager_dir();
+    let _ = config::ensure_manager_dir();
     cleanup_older_than(&staging_root(), STALE_INSTALLER_AGE);
     #[cfg(target_os = "windows")]
     {
@@ -102,7 +103,7 @@ fn cleanup_older_than(root: &Path, max_age: Duration) {
 }
 
 fn run_installer(sender: &Sender<InstallerEvent>) -> Result<InstallerOutcome, String> {
-    let base = ensure_manager_dir()?;
+    let base = config::ensure_manager_dir()?;
     let prepared = prepare_installer(sender, &base)?;
     if !send_progress(
         sender,
@@ -490,64 +491,6 @@ fn extract_archive(archive_path: &Path, destination: &Path) -> Result<(), String
     Ok(())
 }
 
-/// 用户文档文件夹中的 LMManager 目录。Windows 下通过系统 Known Folder API 获取，
-/// 因此 OneDrive 等重定向的“文档”文件夹也会被正确识别。
-#[cfg(target_os = "windows")]
-fn documents_directory() -> Option<PathBuf> {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath};
-
-    let mut raw: *mut u16 = std::ptr::null_mut();
-    // SAFETY: `raw` is writable and receives a CoTaskMem-allocated NUL-terminated UTF-16 path.
-    let result =
-        unsafe { SHGetKnownFolderPath(&FOLDERID_Documents, 0, std::ptr::null_mut(), &mut raw) };
-    if result >= 0 && !raw.is_null() {
-        let mut len = 0usize;
-        // SAFETY: the API guarantees a NUL-terminated string at `raw`.
-        unsafe {
-            while *raw.add(len) != 0 {
-                len += 1;
-            }
-        }
-        // SAFETY: `raw` is valid for `len` UTF-16 code units until CoTaskMemFree below.
-        let path = OsString::from_wide(unsafe { std::slice::from_raw_parts(raw, len) });
-        // SAFETY: `raw` came from SHGetKnownFolderPath and must be freed with CoTaskMemFree.
-        unsafe { CoTaskMemFree(raw.cast()) };
-        let path = PathBuf::from(path);
-        if !path.as_os_str().is_empty() {
-            return Some(path);
-        }
-    }
-    env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Documents"))
-}
-
-#[cfg(target_os = "linux")]
-fn documents_directory() -> Option<PathBuf> {
-    if let Some(documents) = env::var_os("XDG_DOCUMENTS_DIR").filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(documents));
-    }
-    env::var_os("HOME").map(|home| PathBuf::from(home).join("Documents"))
-}
-
-#[cfg(target_os = "macos")]
-fn documents_directory() -> Option<PathBuf> {
-    env::var_os("HOME").map(|home| PathBuf::from(home).join("Documents"))
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-fn documents_directory() -> Option<PathBuf> {
-    env::var_os("HOME").map(|home| PathBuf::from(home).join("Documents"))
-}
-
-fn ensure_manager_dir() -> Result<PathBuf, String> {
-    let documents = documents_directory().ok_or_else(|| "无法定位用户文档文件夹。".to_owned())?;
-    let base = documents.join(MANAGER_DIR_NAME);
-    fs::create_dir_all(&base).map_err(|error| format!("无法创建 LMManager 文件夹：{error}"))?;
-    Ok(base)
-}
-
 fn staging_root() -> PathBuf {
     env::temp_dir().join("LMM").join(STAGING_DIR_NAME)
 }
@@ -768,7 +711,7 @@ mod tests {
         let temp = TempDir::new("extract-into-manager");
         let archive_path = temp.0.join("SMAPI-installer.zip");
         write_fake_archive(&archive_path, "9.9.9");
-        let base = temp.0.join(MANAGER_DIR_NAME);
+        let base = temp.0.join(config::MANAGER_DIR_NAME);
         fs::create_dir_all(&base).expect("create manager dir");
 
         let prepared = install_archive_into_cache(&archive_path, &base, "9.9.9")
@@ -796,7 +739,7 @@ mod tests {
     #[test]
     fn cached_original_installer_is_reused_without_downloading() {
         let temp = TempDir::new("cache-reuse");
-        let base = temp.0.join(MANAGER_DIR_NAME);
+        let base = temp.0.join(config::MANAGER_DIR_NAME);
         let folder = base.join("SMAPI 9.9.9 installer");
         fs::create_dir_all(&folder).expect("create cached original folder");
         let script = folder.join(installer_script_name());
@@ -818,7 +761,7 @@ mod tests {
     #[test]
     fn extracted_cache_chooses_the_numeric_latest_version() {
         let temp = TempDir::new("cache-version");
-        let base = temp.0.join(MANAGER_DIR_NAME);
+        let base = temp.0.join(config::MANAGER_DIR_NAME);
         for version in ["4.5.2", "4.10.0"] {
             let dir = base.join(format!("SMAPI {version} installer"));
             fs::create_dir_all(&dir).expect("create cached version dir");
@@ -864,7 +807,7 @@ mod tests {
             .expect("download official SMAPI installer");
         assert!(archive_path.metadata().expect("archive metadata").len() > 1_000_000);
 
-        let base = temp.0.join(MANAGER_DIR_NAME);
+        let base = temp.0.join(config::MANAGER_DIR_NAME);
         fs::create_dir_all(&base).expect("create manager dir");
         let prepared = install_archive_into_cache(&archive_path, &base, &download.version)
             .expect("extract and cache official SMAPI installer");

@@ -33,6 +33,8 @@ const MAX_ACTIVE_COVERS: usize = 4;
 const MAX_COVER_BYTES: u64 = 6 * 1024 * 1024;
 const COVER_ASPECT: f32 = 16.0 / 9.0;
 const GRID_GAP: f32 = 16.0;
+const TOOLBAR_CONTROL_HEIGHT: f32 = 34.0;
+const TOOLBAR_FONT_SIZE: f32 = 13.5;
 const MODS_QUERY: &str = r#"
 query BrowseMods($filter: ModsFilter, $sort: [ModsSort!], $offset: Int, $count: Int) {
   mods(filter: $filter, sort: $sort, offset: $offset, count: $count) {
@@ -1842,12 +1844,12 @@ fn link_label(ui: &mut Ui, text: &str, color: Color32) -> bool {
 }
 
 fn small_button(ui: &mut Ui, id: Id, label: &str, enabled: bool) -> bool {
-    let font = theme::regular(13.5);
+    let font = theme::regular(TOOLBAR_FONT_SIZE);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), Color32::BLACK);
     let (rect, _) = ui.allocate_exact_size(
-        vec2((galley.size().x + 26.0).max(48.0), 34.0),
+        vec2((galley.size().x + 26.0).max(48.0), TOOLBAR_CONTROL_HEIGHT),
         Sense::hover(),
     );
     let sense = if enabled {
@@ -1920,7 +1922,7 @@ fn search_field(ui: &mut Ui, text: &mut String, width: f32, submit_enabled: bool
     let focused = ui.memory(|memory| memory.has_focus(input_id));
     let mut submitted = false;
     ui.allocate_ui_with_layout(
-        vec2(width, 34.0),
+        vec2(width, TOOLBAR_CONTROL_HEIGHT),
         Layout::left_to_right(Align::Center),
         |ui| {
             Frame::new()
@@ -1989,7 +1991,7 @@ fn category_combo(
                 .popup_style(popup_style.into())
                 .selected_text(
                     RichText::new(selected_label)
-                        .font(theme::regular(13.0))
+                        .font(theme::regular(TOOLBAR_FONT_SIZE))
                         .color(theme::TEXT_PRIMARY),
                 )
                 .show_ui(ui, |ui| {
@@ -2029,7 +2031,7 @@ fn sort_combo(ui: &mut Ui, selected: ModSort, enabled: bool) -> Option<ModSort> 
                 .popup_style(popup_style.into())
                 .selected_text(
                     RichText::new(format!("排序：{}", selected.label()))
-                        .font(theme::regular(13.0))
+                        .font(theme::regular(TOOLBAR_FONT_SIZE))
                         .color(theme::TEXT_PRIMARY),
                 )
                 .show_ui(ui, |ui| {
@@ -2048,6 +2050,7 @@ fn sort_combo(ui: &mut Ui, selected: ModSort, enabled: bool) -> Option<ModSort> 
 }
 
 fn style_combo_button(ui: &mut Ui) {
+    ui.spacing_mut().interact_size.y = TOOLBAR_CONTROL_HEIGHT;
     let widgets = &mut ui.style_mut().visuals.widgets;
     let radius = CornerRadius::same(10);
     widgets.noninteractive.bg_fill = theme::FIELD_BG;

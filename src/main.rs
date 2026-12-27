@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod browse;
+mod config;
 mod icons;
 mod installer;
 mod stardew;

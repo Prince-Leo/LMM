@@ -12,6 +12,7 @@ use eframe::egui::{
 
 use crate::icons::{self, NavIcon};
 use crate::{
+    browse::BrowseState,
     installer::{self, InstallerEvent, InstallerOutcome, InstallerProgress},
     stardew, theme,
 };
@@ -195,7 +196,7 @@ enum SettingsAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ButtonKind {
+pub(crate) enum ButtonKind {
     Primary,
     Secondary,
 }
@@ -291,6 +292,7 @@ pub struct LmmApp {
     smapi_feedback: Option<SmapiFeedback>,
     smapi_watch_from: Option<bool>,
     next_smapi_scan: Option<Instant>,
+    browse: BrowseState,
 }
 
 impl Default for LmmApp {
@@ -309,7 +311,9 @@ impl LmmApp {
             .and_then(stardew::read_manual_path_from);
         let auto_detected =
             stardew::detect_stardew_path().map(|path| path.to_string_lossy().into_owned());
-        Self::from_paths(config_file, auto_detected, manual_path)
+        let mut app = Self::from_paths(config_file, auto_detected, manual_path);
+        app.browse = BrowseState::load_from_disk();
+        app
     }
 
     fn from_paths(
@@ -338,6 +342,7 @@ impl LmmApp {
             smapi_feedback: None,
             smapi_watch_from: None,
             next_smapi_scan: None,
+            browse: BrowseState::default(),
         };
         app.refresh_smapi();
         app
@@ -1336,10 +1341,11 @@ impl LmmApp {
                 let rect = ui.max_rect();
                 match self.current {
                     Page::Home => self.home(ui, rect),
+                    Page::Tour => self.browse.show(ui, rect),
                     Page::Settings => self.settings(ui, rect),
                     _ => {}
                 }
-                // 管理、游览、下载、备份、关于目前保持空白，仅保留背景。
+                // 管理、下载、备份、关于目前保持空白，仅保留背景。
             });
     }
 }
@@ -1446,7 +1452,13 @@ fn source_badge(ui: &mut Ui, source: PathSource) {
     pill_badge(ui, label, foreground, background, dot);
 }
 
-fn action_button(ui: &mut Ui, id: Id, label: &str, kind: ButtonKind, enabled: bool) -> bool {
+pub(crate) fn action_button(
+    ui: &mut Ui,
+    id: Id,
+    label: &str,
+    kind: ButtonKind,
+    enabled: bool,
+) -> bool {
     let label_font = match kind {
         ButtonKind::Primary => theme::bold(14.0),
         ButtonKind::Secondary => theme::regular(14.0),
@@ -1842,6 +1854,20 @@ mod tests {
         let settings_texts = run_frame(&ctx, &mut app, Vec::new(), 7.0);
         assert!(settings_texts.iter().any(|text| text == "设置"));
         assert!(settings_texts.iter().any(|text| text == "星露谷路径"));
+    }
+
+    #[test]
+    fn tour_page_opens_the_nexus_browse_setup_when_no_key_is_saved() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut app = LmmApp {
+            current: Page::Tour,
+            ..LmmApp::default()
+        };
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 0.0);
+        assert!(texts.iter().any(|text| text == "游览"));
+        assert!(texts.iter().any(|text| text == "连接 Nexus Mods"));
+        assert!(texts.iter().any(|text| text == "保存并加载"));
     }
 
     #[test]

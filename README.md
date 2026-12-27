@@ -9,6 +9,7 @@
 - 左侧深色导航栏，自上而下依次为：首页、管理、游览、下载、备份、关于、设置；品牌副标题为“星露谷mod管理器”。
 - 首页居中显示“欢迎使用LMM”和“祝您游玩愉快！”。
 - 设置页自动检测星露谷游戏路径，并支持手动修改、保存和重新检测；同时检测 SMAPI、显示版本，并可启动官方安装器进行安装或卸载。
+- 游览页通过 Nexus Mods API 显示星露谷模组，支持按最新发布、最近更新、热门趋势切换，并可刷新列表或在浏览器中打开模组页面。
 - 点击导航项可切换选中状态；首页和设置页已实现，其余页面暂时保持空白。
 - 支持用键盘 `↑` / `↓` 切换页面，并在首尾循环。
 - 内置 Noto Sans SC 常规与粗体字重，无需系统自带中文字体；窗口图标由代码在运行时绘制。
@@ -63,6 +64,18 @@ LMManager/
 
 如果没有这个文件，每次启动都会使用自动检测结果。
 
+## 游览页：Nexus Mods 模组
+
+![LMM 游览页 API Key 设置](docs/preview-browse.png)
+
+- **首次使用**：进入“游览”页后输入 Nexus Mods API Key，点击“保存并加载”。程序会先请求 `https://api.nexusmods.com/v1/users/validate.json` 验证 Key，验证成功后才保存并加载模组列表。
+- **获取 Key**：页面上的“获取 Nexus API Key ↗”会打开 Nexus Mods 的 API 设置页面；需要在 Nexus Mods 账户设置中生成 API Key。
+- **三个列表**：`最新发布`、`最近更新`、`热门趋势` 分别对应 v1 API 的 `latest_added.json`、`latest_updated.json`、`trending.json` 端点，游戏域名为 `stardewvalley`。Nexus API 每个列表返回约 10 个缓存结果，当前版本不做分页。
+- **模组卡片**：显示模组名称、作者、版本、最近更新日期、简介、推荐数、下载数，以及“在 Nexus 查看 ↗”链接。点击链接会在系统默认浏览器中打开 `https://www.nexusmods.com/stardewvalley/mods/<mod_id>`。当前版本不直接显示模组缩略图。
+- **列表操作**：点击“刷新”可重新获取当前列表；切换分类会自动请求对应列表；“Key 设置”可更换或清除 API Key。
+- **错误提示**：API Key 无效或过期（HTTP 401/403）时会自动打开 Key 设置界面并提示重新输入；HTTP 429 会提示请求过于频繁；网络错误和 JSON 解析错误会显示在页面中并允许重试。
+- **本地保存**：API Key 仅保存在本机用户配置目录，不会写入源码、日志或发送到除 Nexus Mods API 之外的任何地址。Windows 下文件位于 `%APPDATA%\LMM\nexus_api_key.txt`，Linux 为 `$XDG_CONFIG_HOME/LMM/nexus_api_key.txt`（或 `~/.config/LMM/nexus_api_key.txt`），macOS 为 `~/Library/Application Support/LMM/nexus_api_key.txt`。该文件是纯文本，请注意本机账户安全；Linux/macOS 下写入时会设置为仅当前用户可读写（0600）。点击“清除 API Key”会删除该文件并清空内存中的密钥。
+
 ## 运行
 
 需要 Rust 1.95 或更高版本（使用 Rust 2024 Edition）以及 Cargo。
@@ -83,9 +96,9 @@ cargo run --release
 cargo test
 ```
 
-测试覆盖了导航顺序、初始页面与循环切换、首页卡片居中、Steam 多库解析、手动路径读写与恢复、重新检测策略、SMAPI 标记检测与版本解析、官网下载链接解析、安装包安全解压、LMManager 仅保留原始解压目录、本地缓存复用不联网、跨磁盘复制、安装进度与完成/失败状态、安装与卸载后的自动刷新，以及无窗口环境下输入路径、点击保存和页面切换的完整交互。
+测试覆盖了导航顺序、初始页面与循环切换、首页卡片居中、Steam 多库解析、手动路径读写与恢复、重新检测策略、SMAPI 标记检测与版本解析、官网下载链接解析、安装包安全解压、LMManager 仅保留原始解压目录、本地缓存复用不联网、跨磁盘复制、安装进度与完成/失败状态、安装与卸载后的自动刷新、Nexus API Key 本地存取、API 返回数据解析与计数/日期格式化、API Key 设置页和模组卡片渲染，以及无窗口环境下输入路径、点击保存和页面切换的完整交互。
 
-有两个默认忽略的手动验证测试：一个会真实下载并解压官网当前安装包（不会启动安装器或改动游戏目录），另一个会短暂启动一个只写临时标记文件的 Windows 批处理窗口。需要时可运行：
+有三个默认忽略的手动验证测试：一个会真实下载并解压官网当前安装包（不会启动安装器或改动游戏目录），一个会短暂启动一个只写临时标记文件的 Windows 批处理窗口，还有一个会用无效测试 Key 请求 Nexus API 验证 401 错误提示。需要时可运行：
 
 ```powershell
 cargo test -- --ignored
@@ -100,6 +113,8 @@ cargo test -- --ignored
 ├── src/
 │   ├── main.rs          # 窗口配置与程序入口
 │   ├── app.rs           # 页面状态、导航栏、首页与设置页绘制
+│   ├── browse.rs        # Nexus Mods API Key 配置与模组浏览页
+│   ├── config.rs        # 跨平台用户配置目录
 │   ├── icons.rs         # 线性图标、运行时应用图标、圆角渐变
 │   ├── installer.rs     # 官网下载、zip 解压与安装脚本窗口启动
 │   ├── stardew.rs       # 游戏路径检测、SMAPI 状态与版本、设置文件读写

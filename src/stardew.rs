@@ -3,6 +3,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::config;
+
 pub const STARDEW_FOLDER: &str = "Stardew Valley";
 const STEAM_APP_ID: &str = "413150";
 
@@ -470,38 +472,7 @@ fn parse_reg_query_output(output: &str, value_name: &str) -> Option<String> {
 
 /// 手动设置保存在当前用户的应用配置目录，不影响游戏安装目录。
 pub fn config_file_path() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        let base = env::var_os("APPDATA").map(PathBuf::from).or_else(|| {
-            env::var_os("USERPROFILE")
-                .map(|home| PathBuf::from(home).join("AppData").join("Roaming"))
-        })?;
-        Some(base.join("LMM").join("game_path.txt"))
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let base = env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-        Some(base.join("LMM").join("game_path.txt"))
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let home = PathBuf::from(env::var_os("HOME")?);
-        Some(
-            home.join("Library")
-                .join("Application Support")
-                .join("LMM")
-                .join("game_path.txt"),
-        )
-    }
-
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-    {
-        None
-    }
+    config::directory().map(|directory| directory.join("game_path.txt"))
 }
 
 pub fn read_manual_path_from(file: &Path) -> Option<String> {

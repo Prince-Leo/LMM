@@ -241,7 +241,8 @@ struct InstallerTask {
 impl InstallerTask {
     fn caption(&self) -> String {
         match &self.progress {
-            None | Some(InstallerProgress::Resolving) => "正在获取 SMAPI 最新版本…".to_owned(),
+            None => "正在准备 SMAPI 安装程序…".to_owned(),
+            Some(InstallerProgress::Resolving) => "正在获取 SMAPI 最新版本…".to_owned(),
             Some(InstallerProgress::Downloading {
                 version,
                 received,
@@ -300,7 +301,7 @@ impl Default for LmmApp {
 impl LmmApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::configure(&cc.egui_ctx);
-        installer::cleanup_stale_installer_dirs();
+        installer::initialize_manager_directory();
         let config_file = stardew::config_file_path();
         let manual_path = config_file
             .as_deref()

@@ -322,8 +322,47 @@ fn extract_archive(archive_path: &Path, destination: &Path) -> Result<(), String
     Ok(())
 }
 
+/// 安装器解压位置不能位于 `%TEMP%` 下：官方 Windows 脚本会把任何包含
+/// `%TEMP%` 的安装器路径误判成“仍在 zip 压缩包内运行”。
+#[cfg(target_os = "windows")]
 fn installer_root() -> PathBuf {
-    env::temp_dir().join("LMM").join("smapi-installer")
+    let base = env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("AppData").join("Local"))
+        })
+        .or_else(|| env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("LMM").join("smapi-installer")
+}
+
+#[cfg(target_os = "linux")]
+fn installer_root() -> PathBuf {
+    let base = env::var_os("XDG_CACHE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .or_else(|| env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("LMM").join("smapi-installer")
+}
+
+#[cfg(target_os = "macos")]
+fn installer_root() -> PathBuf {
+    let base = env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Library").join("Caches"))
+        .or_else(|| env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("LMM").join("smapi-installer")
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+fn installer_root() -> PathBuf {
+    env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("LMM")
+        .join("smapi-installer")
 }
 
 fn create_run_dir() -> Result<PathBuf, String> {
@@ -331,7 +370,7 @@ fn create_run_dir() -> Result<PathBuf, String> {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos());
     let run_dir = installer_root().join(format!("run-{}-{nonce}", std::process::id()));
-    fs::create_dir_all(&run_dir).map_err(|error| format!("无法创建临时目录：{error}"))?;
+    fs::create_dir_all(&run_dir).map_err(|error| format!("无法创建安装工作目录：{error}"))?;
     Ok(run_dir)
 }
 
@@ -546,6 +585,28 @@ mod tests {
         fs::write(&untouched, b"keep").expect("write outside file");
         cleanup_older_than(&temp.0, Duration::from_secs(0));
         assert!(untouched.is_file());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_installer_work_dir_is_outside_temp_for_the_official_script() {
+        let root = installer_root();
+        let temp = env::temp_dir();
+        let root_text = root.to_string_lossy().replace('/', "\\").to_lowercase();
+        let temp_text = temp
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase();
+
+        assert_eq!(
+            root.file_name().and_then(|name| name.to_str()),
+            Some("smapi-installer")
+        );
+        assert!(
+            !root_text.contains(&temp_text),
+            "installer root must not contain TEMP: root={root_text}, temp={temp_text}"
+        );
     }
 
     /// 手动验证真实官网下载与解压流程；不会启动安装器，也不会修改游戏目录。

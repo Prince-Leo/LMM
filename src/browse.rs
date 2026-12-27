@@ -35,6 +35,9 @@ const COVER_ASPECT: f32 = 16.0 / 9.0;
 const GRID_GAP: f32 = 16.0;
 const TOOLBAR_CONTROL_HEIGHT: f32 = 34.0;
 const TOOLBAR_FONT_SIZE: f32 = 13.5;
+const CARD_FOOTER_HEIGHT: f32 = 24.0;
+const CARD_FOOTER_GAP: f32 = 6.0;
+const CARD_FOOTER_FONT_SIZE: f32 = 11.5;
 const MODS_QUERY: &str = r#"
 query BrowseMods($filter: ModsFilter, $sort: [ModsSort!], $offset: Int, $count: Int) {
   mods(filter: $filter, sort: $sort, offset: $offset, count: $count) {
@@ -236,6 +239,10 @@ impl NexusMod {
             "https://www.nexusmods.com/{STARDEW_DOMAIN}/mods/{}",
             self.mod_id
         )
+    }
+
+    fn files_url(&self) -> String {
+        format!("{}?tab=files", self.url())
     }
 
     fn author_name(&self) -> Option<&str> {
@@ -1775,7 +1782,7 @@ fn grid_card_width(width: f32, columns: usize) -> f32 {
 fn grid_card_height(card_width: f32) -> f32 {
     let inner_width = (card_width - 20.0).max(100.0);
     let cover_height = (inner_width / COVER_ASPECT).round();
-    20.0 + cover_height + 10.0 + 44.0 + 3.0 + 18.0 + 5.0 + 36.0 + 8.0 + 18.0
+    20.0 + cover_height + 10.0 + 44.0 + 3.0 + 18.0 + 5.0 + 36.0 + 8.0 + CARD_FOOTER_HEIGHT
 }
 
 fn format_count(value: u64) -> String {
@@ -2108,6 +2115,92 @@ fn clamped_text(ui: &mut Ui, text: &str, font: FontId, color: Color32, max_rows:
     ui.painter().galley(rect.min, galley, color);
 }
 
+fn download_button_id(module_id: u64) -> Id {
+    Id::unique(("browse_mod_download", module_id))
+}
+
+fn measure_text_width(ui: &Ui, text: &str, font: FontId) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font, Color32::BLACK)
+        .size()
+        .x
+}
+
+fn footer_download_width(ui: &Ui) -> f32 {
+    (measure_text_width(ui, "下载", theme::regular(CARD_FOOTER_FONT_SIZE)) + 11.0).max(34.0)
+}
+
+fn footer_stats_layout(
+    ui: &Ui,
+    footer_width: f32,
+    stats: &str,
+    download_width: f32,
+) -> (&'static str, f32, f32) {
+    const ARROW_LABEL: &str = "查看 ↗";
+    const PLAIN_LABEL: &str = "查看";
+    let gap_total = CARD_FOOTER_GAP * 2.0;
+    let font = theme::regular(CARD_FOOTER_FONT_SIZE);
+    let arrow_width = measure_text_width(ui, ARROW_LABEL, font.clone());
+    let plain_width = measure_text_width(ui, PLAIN_LABEL, font);
+    let arrow_available = (footer_width - download_width - arrow_width - gap_total - 1.0).max(0.0);
+    for size in [CARD_FOOTER_FONT_SIZE, 11.0, 10.5] {
+        if measure_text_width(ui, stats, theme::regular(size)) <= arrow_available {
+            return (ARROW_LABEL, size, arrow_available);
+        }
+    }
+    let plain_available = (footer_width - download_width - plain_width - gap_total - 1.0).max(0.0);
+    for size in [CARD_FOOTER_FONT_SIZE, 11.0, 10.5, 10.0] {
+        if measure_text_width(ui, stats, theme::regular(size)) <= plain_available {
+            return (PLAIN_LABEL, size, plain_available);
+        }
+    }
+    (PLAIN_LABEL, 10.0, plain_available)
+}
+
+fn footer_download_button(ui: &mut Ui, id: Id) -> bool {
+    let font = theme::regular(CARD_FOOTER_FONT_SIZE);
+    let galley = ui
+        .painter()
+        .layout_no_wrap("下载".to_owned(), font, Color32::BLACK);
+    let width = (galley.size().x + 11.0).max(34.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 22.0), Sense::hover());
+    let response = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let keyboard = response.has_focus()
+        && ui.input(|input| input.key_pressed(Key::Enter) || input.key_pressed(Key::Space));
+    let clicked = response.clicked() || keyboard;
+    let hover =
+        ui.ctx()
+            .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.10);
+    let pressed = response.is_pointer_button_down_on();
+    let fill = if pressed {
+        theme::ACCENT_DEEP
+    } else {
+        theme::mix(theme::ACCENT, theme::ACCENT_LIGHT, hover)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(8), fill);
+    painter.galley(
+        pos2(
+            rect.center().x - galley.size().x / 2.0,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        Color32::WHITE,
+    );
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect.expand(2.0),
+            CornerRadius::same(10),
+            Stroke::new(1.5, Color32::from_rgba_unmultiplied(132, 117, 250, 180)),
+            StrokeKind::Outside,
+        );
+    }
+    let _ = response.on_hover_text("在浏览器中打开文件下载页");
+    clicked
+}
+
 fn state_card_frame() -> Frame {
     Frame::new()
         .fill(theme::CARD_BG)
@@ -2401,49 +2494,64 @@ fn mod_card(ui: &mut Ui, module: &NexusMod, cover: CoverState<'_>, width: f32, h
                 2,
             );
 
-            let remaining = ui.available_height() - 20.0;
+            let remaining = ui.available_height() - CARD_FOOTER_HEIGHT;
             if remaining > 0.0 {
                 ui.add_space(remaining);
             }
             let footer_width = ui.available_width();
+            let stats_text = format!(
+                "下载 {} · 推荐 {}",
+                format_count(module.downloads),
+                format_count(module.endorsements)
+            );
+            let download_width = footer_download_width(ui);
+            let (view_label, stats_font_size, stats_width) =
+                footer_stats_layout(ui, footer_width, &stats_text, download_width);
             ui.allocate_ui_with_layout(
-                vec2(footer_width, 20.0),
+                vec2(footer_width, CARD_FOOTER_HEIGHT),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let stats_width = (footer_width - 44.0).max(60.0);
+                    ui.spacing_mut().item_spacing.x = CARD_FOOTER_GAP;
                     ui.allocate_ui_with_layout(
                         vec2(stats_width, 18.0),
                         Layout::top_down(Align::LEFT),
                         |ui| {
                             clamped_text(
                                 ui,
-                                &format!(
-                                    "下载 {} · 推荐 {}",
-                                    format_count(module.downloads),
-                                    format_count(module.endorsements)
-                                ),
-                                theme::regular(11.5),
+                                &stats_text,
+                                theme::regular(stats_font_size),
                                 theme::TEXT_SECONDARY,
                                 1,
                             );
                         },
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("查看 ↗")
-                                .font(theme::regular(11.5))
-                                .color(theme::ACCENT),
-                        );
-                    });
+                    let view = ui
+                        .add(
+                            Label::new(
+                                RichText::new(view_label)
+                                    .font(theme::regular(CARD_FOOTER_FONT_SIZE))
+                                    .color(theme::ACCENT),
+                            )
+                            .sense(Sense::click()),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("打开 Nexus 模组页面");
+                    if view.clicked() {
+                        ui.ctx().open_url(OpenUrl::new_tab(module.url()));
+                    }
+                    if footer_download_button(ui, download_button_id(module.mod_id)) {
+                        ui.ctx().open_url(OpenUrl::new_tab(module.files_url()));
+                    }
                 },
             );
         },
     );
 
+    let footer_top = inner_rect.bottom() - CARD_FOOTER_HEIGHT;
+    let body_rect = Rect::from_min_max(rect.min, pos2(rect.max.x, footer_top - 2.0));
     let response = ui
         .interact(
-            rect,
+            body_rect,
             Id::unique(("browse_mod_card", module.mod_id)),
             Sense::click(),
         )
@@ -2493,7 +2601,7 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use eframe::egui::{Event, Pos2, RawInput};
+    use eframe::egui::{Event, Modifiers, OutputCommand, PointerButton, Pos2, RawInput};
 
     use super::*;
 
@@ -2598,6 +2706,61 @@ mod tests {
         (texts, open_settings)
     }
 
+    fn run_browse_output(
+        ctx: &egui::Context,
+        state: &mut BrowseState,
+        key: Option<&str>,
+        events: Vec<Event>,
+        time: f64,
+    ) -> egui::FullOutput {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120.0, 720.0))),
+            events,
+            time: Some(time),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE.fill(theme::CONTENT_BG))
+                .show(ui, |ui| {
+                    let _ = state.show(ui, ui.max_rect(), key);
+                });
+        })
+    }
+
+    fn click_browse_target(
+        ctx: &egui::Context,
+        state: &mut BrowseState,
+        key: Option<&str>,
+        target: Pos2,
+        time: f64,
+    ) -> Vec<OutputCommand> {
+        let press = Event::PointerButton {
+            pos: target,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        };
+        let release = Event::PointerButton {
+            pos: target,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        };
+        let mut commands = Vec::new();
+        for (events, at) in [
+            (vec![Event::PointerMoved(target)], time),
+            (vec![press], time + 0.05),
+            (vec![release], time + 0.10),
+            (Vec::new(), time + 0.25),
+        ] {
+            let mut output = run_browse_output(ctx, state, key, events, at);
+            commands.extend(std::mem::take(&mut output.platform_output.commands));
+            output.drop_without_applying_deltas();
+        }
+        commands
+    }
+
     fn collect_texts(shape: &egui::Shape, texts: &mut Vec<String>) {
         match shape {
             egui::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
@@ -2675,6 +2838,10 @@ mod tests {
         assert_eq!(
             module.url(),
             "https://www.nexusmods.com/stardewvalley/mods/1000"
+        );
+        assert_eq!(
+            module.files_url(),
+            "https://www.nexusmods.com/stardewvalley/mods/1000?tab=files"
         );
         assert_eq!(
             short_date(module.updated_at.as_deref()).as_deref(),
@@ -2996,6 +3163,32 @@ mod tests {
         assert!(ctx.read_response(Id::unique(REFRESH_BUTTON_ID)).is_some());
         assert!(ctx.read_response(Id::unique(PREV_PAGE_BUTTON_ID)).is_some());
         assert!(ctx.read_response(Id::unique(NEXT_PAGE_BUTTON_ID)).is_some());
+        assert!(ctx.read_response(download_button_id(1000)).is_some());
+    }
+
+    #[test]
+    fn download_button_opens_the_mod_files_tab() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut state = loaded_state(18, 15);
+        let _ = run_browse_frame(&ctx, &mut state, Some("test-key"));
+        let target = ctx
+            .read_response(download_button_id(1000))
+            .expect("download button response")
+            .rect
+            .center();
+        let commands = click_browse_target(&ctx, &mut state, Some("test-key"), target, 1.0);
+        let opened: Vec<&str> = commands
+            .iter()
+            .filter_map(|command| match command {
+                OutputCommand::OpenUrl(url) => Some(url.url.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            opened,
+            ["https://www.nexusmods.com/stardewvalley/mods/1000?tab=files"]
+        );
     }
 
     #[test]

@@ -46,6 +46,167 @@ pub fn looks_like_game_dir(path: &Path) -> bool {
             .is_file()
 }
 
+/// SMAPI 安装状态与可读取到的版本号。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SmapiInstallation {
+    pub installed: bool,
+    pub smapi_version: Option<String>,
+    pub game_version: Option<String>,
+}
+
+/// 检查指定游戏目录里是否安装了 SMAPI，并读取 SMAPI 与游戏版本。
+///
+/// 官方 SMAPI 会写入 `StardewModdingAPI.exe`、`StardewModdingAPI.dll` 和
+/// `smapi-internal`。只要启动器存在，或 DLL 与内部目录同时存在，就视为已安装。
+pub fn inspect_smapi(game_dir: &Path) -> SmapiInstallation {
+    let game_version = detect_game_version(game_dir);
+    let smapi_exe = game_dir.join("StardewModdingAPI.exe");
+    let smapi_launcher = game_dir.join("StardewModdingAPI");
+    let smapi_dll = game_dir.join("StardewModdingAPI.dll");
+    let smapi_internal = game_dir.join("smapi-internal");
+
+    let installed = smapi_exe.is_file()
+        || smapi_launcher.is_file()
+        || (smapi_dll.is_file() && smapi_internal.is_dir());
+    if !installed {
+        return SmapiInstallation {
+            installed: false,
+            smapi_version: None,
+            game_version,
+        };
+    }
+
+    let smapi_version = file_version(&smapi_exe)
+        .or_else(|| file_version(&smapi_dll))
+        .or_else(|| file_version(&smapi_launcher));
+    SmapiInstallation {
+        installed: true,
+        smapi_version,
+        game_version,
+    }
+}
+
+fn detect_game_version(game_dir: &Path) -> Option<String> {
+    file_version(&game_dir.join("Stardew Valley.dll"))
+        .or_else(|| file_version(&game_dir.join("Stardew Valley.exe")))
+        .or_else(|| {
+            fs::read_to_string(game_dir.join("Stardew Valley.deps.json"))
+                .ok()
+                .and_then(|contents| parse_deps_game_version(&contents))
+        })
+}
+
+fn parse_deps_game_version(contents: &str) -> Option<String> {
+    let marker = "\"Stardew Valley/";
+    let start = contents.find(marker)? + marker.len();
+    let rest = &contents[start..];
+    let end = rest.find('"')?;
+    normalize_version(rest[..end].trim())
+}
+
+/// 统一成点分版本号，并去掉末尾多余的 `.0`（如 4.5.2.0 → 4.5.2）。
+fn normalize_version(raw: &str) -> Option<String> {
+    let mut parts = raw
+        .split('.')
+        .map(|part| part.trim().parse::<u32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if parts.is_empty() {
+        return None;
+    }
+    while parts.len() > 2 && parts.last() == Some(&0) {
+        parts.pop();
+    }
+    Some(
+        parts
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join("."),
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn file_version(path: &Path) -> Option<String> {
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+
+    #[repr(C)]
+    struct VsFixedFileInfo {
+        signature: u32,
+        struct_version: u32,
+        file_version_ms: u32,
+        file_version_ls: u32,
+        product_version_ms: u32,
+        product_version_ls: u32,
+        file_flags_mask: u32,
+        file_flags: u32,
+        file_os: u32,
+        file_type: u32,
+        file_subtype: u32,
+        file_date_ms: u32,
+        file_date_ls: u32,
+    }
+
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut handle = 0u32;
+
+    // SAFETY: `wide_path` is a NUL-terminated UTF-16 path and `handle` is writable.
+    let size = unsafe { GetFileVersionInfoSizeW(wide_path.as_ptr(), &mut handle) };
+    if size == 0 {
+        return None;
+    }
+
+    let mut block = vec![0u32; (size as usize).div_ceil(4)];
+    // SAFETY: `block` has at least `size` bytes and is correctly aligned for the API output.
+    let loaded =
+        unsafe { GetFileVersionInfoW(wide_path.as_ptr(), 0, size, block.as_mut_ptr().cast()) };
+    if loaded == 0 {
+        return None;
+    }
+
+    let root = [u16::from(b'\\'), 0];
+    let mut info = std::ptr::null_mut::<c_void>();
+    let mut info_len = 0u32;
+    // SAFETY: `block` contains the version resource loaded above; `root` is NUL-terminated.
+    let found = unsafe {
+        VerQueryValueW(
+            block.as_ptr().cast(),
+            root.as_ptr(),
+            &mut info,
+            &mut info_len,
+        )
+    };
+    if found == 0 || info.is_null() || (info_len as usize) < std::mem::size_of::<VsFixedFileInfo>()
+    {
+        return None;
+    }
+
+    // SAFETY: the API confirmed `info` points to a full VS_FIXEDFILEINFO structure.
+    let fixed = unsafe { &*info.cast::<VsFixedFileInfo>() };
+    if fixed.signature != 0xFEEF_04BD {
+        return None;
+    }
+
+    normalize_version(&format!(
+        "{}.{}.{}.{}",
+        fixed.file_version_ms >> 16,
+        fixed.file_version_ms & 0xFFFF,
+        fixed.file_version_ls >> 16,
+        fixed.file_version_ls & 0xFFFF
+    ))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn file_version(_path: &Path) -> Option<String> {
+    None
+}
+
 /// 自动查找星露谷：先检查 Steam（含多库目录），再检查常见的 GOG / Xbox 位置。
 pub fn detect_stardew_path() -> Option<PathBuf> {
     for steam_root in steam_roots() {
@@ -534,5 +695,57 @@ mod tests {
         assert!(!config.exists());
         assert_eq!(read_manual_path_from(&config), None);
         write_manual_path_to(&config, None).expect("removing a missing file is fine");
+    }
+
+    #[test]
+    fn versions_are_normalized_and_deps_fallback_works() {
+        assert_eq!(normalize_version("4.5.2.0").as_deref(), Some("4.5.2"));
+        assert_eq!(
+            normalize_version("1.6.15.24356").as_deref(),
+            Some("1.6.15.24356")
+        );
+        assert_eq!(normalize_version("1.6.0.0").as_deref(), Some("1.6"));
+        assert_eq!(normalize_version("not-a-version"), None);
+
+        let deps = r#"{ "targets": { ".NETCoreApp,Version=v6.0": { "Stardew Valley/1.6.15.24356": {} } } }"#;
+        assert_eq!(
+            parse_deps_game_version(deps).as_deref(),
+            Some("1.6.15.24356")
+        );
+    }
+
+    #[test]
+    fn smapi_installation_is_detected_and_reports_game_version() {
+        let temp = TempDir::new("smapi");
+        let game = make_game_dir(&temp.0.join("steamapps"));
+        fs::write(
+            game.join("Stardew Valley.deps.json"),
+            r#"{ "targets": { "Stardew Valley/1.6.15.24356": {} } }"#,
+        )
+        .expect("write deps json");
+
+        let status = inspect_smapi(&game);
+        assert!(!status.installed);
+        assert_eq!(status.smapi_version, None);
+        assert_eq!(status.game_version.as_deref(), Some("1.6.15.24356"));
+
+        write_file(&game.join("smapi-internal").join("config.json"));
+        write_file(&game.join("StardewModdingAPI.dll"));
+        assert!(inspect_smapi(&game).installed);
+
+        write_file(&game.join("StardewModdingAPI.exe"));
+        let status = inspect_smapi(&game);
+        assert!(status.installed);
+        assert_eq!(status.game_version.as_deref(), Some("1.6.15.24356"));
+    }
+
+    #[test]
+    fn smapi_requires_its_own_markers() {
+        let temp = TempDir::new("smapi-missing");
+        let game = make_game_dir(&temp.0.join("steamapps"));
+        assert!(!inspect_smapi(&game).installed);
+
+        fs::create_dir_all(game.join("smapi-internal")).expect("create smapi-internal");
+        assert!(!inspect_smapi(&game).installed);
     }
 }

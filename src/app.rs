@@ -12,6 +12,7 @@ use crate::{stardew, theme};
 const PATH_INPUT_ID: &str = "settings_path_input";
 const SAVE_BUTTON_ID: &str = "settings_save_button";
 const REDETECT_BUTTON_ID: &str = "settings_redetect_button";
+const SMAPI_INSTALL_BUTTON_ID: &str = "settings_smapi_install_button";
 
 const SIDEBAR_GUTTER: f32 = 24.0;
 const BRAND_LOGO_SIZE: f32 = 44.0;
@@ -200,6 +201,7 @@ pub struct LmmApp {
     path_source: PathSource,
     notice: Option<SettingsNotice>,
     config_file: Option<PathBuf>,
+    smapi: Option<stardew::SmapiInstallation>,
 }
 
 impl Default for LmmApp {
@@ -233,7 +235,7 @@ impl LmmApp {
                 None => (None, PathSource::Missing, String::new()),
             },
         };
-        Self {
+        let mut app = Self {
             current: Page::Home,
             path_input,
             applied_path,
@@ -241,7 +243,10 @@ impl LmmApp {
             path_source,
             notice: None,
             config_file,
-        }
+            smapi: None,
+        };
+        app.refresh_smapi();
+        app
     }
 
     #[cfg(test)]
@@ -262,6 +267,16 @@ impl LmmApp {
 
     fn is_path_dirty(&self) -> bool {
         self.path_input.trim() != self.applied_path.as_deref().unwrap_or("")
+    }
+
+    /// 根据当前生效的游戏路径刷新 SMAPI 安装状态与版本信息。
+    fn refresh_smapi(&mut self) {
+        self.smapi = self
+            .applied_path
+            .as_deref()
+            .map(Path::new)
+            .filter(|game_dir| stardew::looks_like_game_dir(game_dir))
+            .map(stardew::inspect_smapi);
     }
 
     fn status_message(&self) -> (String, Color32) {
@@ -323,12 +338,14 @@ impl LmmApp {
                     self.applied_path = Some(auto_path);
                     self.path_source = PathSource::Auto;
                     self.notice = Some(SettingsNotice::RestoredAuto);
+                    self.refresh_smapi();
                 }
                 None => {
                     self.path_input.clear();
                     self.applied_path = None;
                     self.path_source = PathSource::Missing;
                     self.notice = Some(SettingsNotice::ClearedMissing);
+                    self.refresh_smapi();
                 }
             }
             return;
@@ -344,6 +361,7 @@ impl LmmApp {
                 self.path_input = cleaned.clone();
                 self.applied_path = Some(cleaned);
                 self.path_source = PathSource::Manual;
+                self.refresh_smapi();
                 self.notice = Some(if valid {
                     SettingsNotice::Saved
                 } else {
@@ -373,6 +391,7 @@ impl LmmApp {
             self.path_input = auto_path.clone();
             self.applied_path = Some(auto_path);
             self.path_source = PathSource::Auto;
+            self.refresh_smapi();
             self.notice = Some(match clear_result {
                 Ok(()) => SettingsNotice::AutoApplied,
                 Err(error) => SettingsNotice::SaveFailed(format!(
@@ -386,6 +405,7 @@ impl LmmApp {
             self.applied_path = None;
             self.path_source = PathSource::Missing;
             self.notice = Some(SettingsNotice::AutoMissing);
+            self.refresh_smapi();
         }
     }
 
@@ -749,204 +769,212 @@ impl LmmApp {
 
         let compact = rect.height() < 660.0 || rect.width() < 720.0;
         let side_padding = if rect.width() < 620.0 { 28.0 } else { 48.0 };
-        let top_padding = if compact { 28.0 } else { 46.0 };
+        let top_padding = if compact { 18.0 } else { 40.0 };
         let width = (rect.width() - side_padding * 2.0).clamp(360.0, 720.0);
-        let container = Rect::from_min_size(
-            pos2(rect.center().x - width / 2.0, rect.top() + top_padding),
-            vec2(width, rect.height() - top_padding - 18.0),
+        let viewport = Rect::from_min_size(
+            pos2(rect.center().x - width / 2.0, rect.top()),
+            vec2(width + 18.0, rect.height()),
         );
         let mut action = SettingsAction::None;
 
         let _ = ui.scope_builder(
             egui::UiBuilder::new()
-                .max_rect(container)
+                .max_rect(viewport)
                 .layout(Layout::top_down(Align::LEFT)),
             |ui| {
-                ui.set_width(width);
-                ui.label(
-                    RichText::new("设置")
-                        .font(theme::bold(30.0))
-                        .color(theme::TEXT_PRIMARY),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("管理星露谷的游戏目录。")
-                        .font(theme::regular(14.0))
-                        .color(theme::TEXT_SECONDARY),
-                );
-                ui.add_space(if compact { 16.0 } else { 22.0 });
-
-                let card_margin = if compact { 22 } else { 28 };
-                Frame::new()
-                    .fill(theme::CARD_BG)
-                    .stroke(Stroke::new(1.0, theme::CARD_BORDER))
-                    .corner_radius(CornerRadius::same(24))
-                    .inner_margin(Margin::same(card_margin))
-                    .shadow(Shadow {
-                        offset: [0, 18],
-                        blur: 44,
-                        spread: 0,
-                        color: Color32::from_rgba_unmultiplied(50, 58, 104, 22),
-                    })
+                let _ = egui::ScrollArea::vertical()
+                    .id_salt("settings_scroll")
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        let source = self.path_source;
-
-                        ui.horizontal(|ui| {
-                            let (icon_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
-                            let painter = ui.painter();
-                            painter.rect_filled(
-                                icon_rect,
-                                CornerRadius::same(12),
-                                Color32::from_rgb(240, 238, 255),
-                            );
-                            icons::paint_folder_icon(painter, icon_rect.center(), theme::ACCENT);
-
-                            ui.add_space(2.0);
-                            ui.vertical(|ui| {
-                                ui.add_space(1.0);
-                                ui.label(
-                                    RichText::new("星露谷路径")
-                                        .font(theme::bold(18.0))
-                                        .color(theme::TEXT_PRIMARY),
-                                );
-                                ui.add_space(2.0);
-                                ui.add(
-                                    Label::new(
-                                        RichText::new(source.caption())
-                                            .font(theme::regular(12.5))
-                                            .color(theme::TEXT_SECONDARY),
-                                    )
-                                    .wrap_mode(TextWrapMode::Wrap),
-                                );
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                source_badge(ui, source);
-                            });
-                        });
-
-                        ui.add_space(18.0);
-                        let input_id = Id::unique(PATH_INPUT_ID);
-                        let input_focused = ui.memory(|memory| memory.has_focus(input_id));
-                        let input_frame = Frame::new()
-                            .fill(if input_focused {
-                                theme::CARD_BG
-                            } else {
-                                theme::FIELD_BG
-                            })
-                            .stroke(Stroke::new(
-                                if input_focused { 1.5 } else { 1.0 },
-                                if input_focused {
-                                    theme::ACCENT
-                                } else {
-                                    theme::FIELD_BORDER
-                                },
-                            ))
-                            .corner_radius(CornerRadius::same(12))
-                            .inner_margin(Margin::symmetric(14, 11));
-                        input_frame.show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            let response = ui.add(
-                                TextEdit::singleline(&mut self.path_input)
-                                    .id(input_id)
-                                    .frame(Frame::NONE)
-                                    .font(theme::regular(15.0))
-                                    .text_color(theme::TEXT_PRIMARY)
-                                    .hint_text(
-                                        RichText::new("输入星露谷游戏根目录")
-                                            .font(theme::regular(15.0))
-                                            .color(theme::TEXT_MUTED),
-                                    )
-                                    .margin(Margin::ZERO)
-                                    .desired_width(f32::INFINITY)
-                                    .align(Align2::LEFT_CENTER)
-                                    .char_limit(2048),
-                            );
-                            if response.changed() {
-                                self.notice = None;
-                            }
-                            let enter_pressed = ui.input(|input| input.key_pressed(Key::Enter));
-                            if enter_pressed && (response.has_focus() || response.lost_focus()) {
-                                action = SettingsAction::Save;
-                            }
-                        });
-
-                        ui.add_space(9.0);
-                        let (status_text, status_color) = self.status_message();
-                        status_line(ui, &status_text, status_color);
-                        ui.add_space(16.0);
-
-                        let save_enabled = self.is_path_dirty();
-                        ui.allocate_ui_with_layout(
-                            vec2(ui.available_width(), 42.0),
-                            Layout::right_to_left(Align::Center),
-                            |ui| {
-                                if action_button(
-                                    ui,
-                                    Id::unique(SAVE_BUTTON_ID),
-                                    "保存路径",
-                                    ButtonKind::Primary,
-                                    save_enabled,
-                                ) {
-                                    action = SettingsAction::Save;
-                                }
-                                if action_button(
-                                    ui,
-                                    Id::unique(REDETECT_BUTTON_ID),
-                                    "重新检测",
-                                    ButtonKind::Secondary,
-                                    true,
-                                ) {
-                                    action = SettingsAction::Redetect;
-                                }
-                            },
-                        );
-
-                        ui.add_space(20.0);
-                        let (divider_rect, _) =
-                            ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-                        ui.painter()
-                            .rect_filled(divider_rect, CornerRadius::ZERO, theme::DIVIDER);
-                        ui.add_space(16.0);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.set_width(width);
+                        ui.add_space(top_padding);
                         ui.label(
-                            RichText::new("自动检测结果")
-                                .font(theme::bold(13.0))
+                            RichText::new("设置")
+                                .font(theme::bold(30.0))
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("管理星露谷的游戏目录。")
+                                .font(theme::regular(14.0))
                                 .color(theme::TEXT_SECONDARY),
                         );
-                        ui.add_space(7.0);
-                        match &self.auto_detected {
-                            Some(auto_path) => {
-                                Frame::new()
-                                    .fill(theme::FIELD_BG)
-                                    .corner_radius(CornerRadius::same(10))
-                                    .inner_margin(Margin::symmetric(12, 10))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.add(
-                                            Label::new(
-                                                RichText::new(auto_path)
-                                                    .font(theme::regular(13.0))
-                                                    .color(theme::TEXT_SECONDARY),
-                                            )
-                                            .wrap_mode(TextWrapMode::Wrap)
-                                            .selectable(true),
-                                        );
-                                    });
-                            }
-                            None => {
-                                ui.add(
-                                    Label::new(
-                                        RichText::new(
-                                            "未检测到星露谷。你可以在上方手动填写游戏根目录。",
-                                        )
-                                        .font(theme::regular(13.0))
-                                        .color(theme::TEXT_MUTED),
-                                    )
-                                    .wrap_mode(TextWrapMode::Wrap),
+                        ui.add_space(if compact { 12.0 } else { 18.0 });
+
+                        settings_card_frame(compact).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let source = self.path_source;
+
+                            ui.horizontal(|ui| {
+                                let (icon_rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
+                                let painter = ui.painter();
+                                painter.rect_filled(
+                                    icon_rect,
+                                    CornerRadius::same(12),
+                                    Color32::from_rgb(240, 238, 255),
                                 );
+                                icons::paint_folder_icon(
+                                    painter,
+                                    icon_rect.center(),
+                                    theme::ACCENT,
+                                );
+
+                                ui.add_space(2.0);
+                                ui.vertical(|ui| {
+                                    ui.add_space(1.0);
+                                    ui.label(
+                                        RichText::new("星露谷路径")
+                                            .font(theme::bold(18.0))
+                                            .color(theme::TEXT_PRIMARY),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(source.caption())
+                                                .font(theme::regular(12.5))
+                                                .color(theme::TEXT_SECONDARY),
+                                        )
+                                        .wrap_mode(TextWrapMode::Wrap),
+                                    );
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    source_badge(ui, source);
+                                });
+                            });
+
+                            ui.add_space(if compact { 12.0 } else { 18.0 });
+                            let input_id = Id::unique(PATH_INPUT_ID);
+                            let input_focused = ui.memory(|memory| memory.has_focus(input_id));
+                            let input_frame = Frame::new()
+                                .fill(if input_focused {
+                                    theme::CARD_BG
+                                } else {
+                                    theme::FIELD_BG
+                                })
+                                .stroke(Stroke::new(
+                                    if input_focused { 1.5 } else { 1.0 },
+                                    if input_focused {
+                                        theme::ACCENT
+                                    } else {
+                                        theme::FIELD_BORDER
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::symmetric(14, 11));
+                            input_frame.show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let response = ui.add(
+                                    TextEdit::singleline(&mut self.path_input)
+                                        .id(input_id)
+                                        .frame(Frame::NONE)
+                                        .font(theme::regular(15.0))
+                                        .text_color(theme::TEXT_PRIMARY)
+                                        .hint_text(
+                                            RichText::new("输入星露谷游戏根目录")
+                                                .font(theme::regular(15.0))
+                                                .color(theme::TEXT_MUTED),
+                                        )
+                                        .margin(Margin::ZERO)
+                                        .desired_width(f32::INFINITY)
+                                        .align(Align2::LEFT_CENTER)
+                                        .char_limit(2048),
+                                );
+                                if response.changed() {
+                                    self.notice = None;
+                                }
+                                let enter_pressed = ui.input(|input| input.key_pressed(Key::Enter));
+                                if enter_pressed && (response.has_focus() || response.lost_focus())
+                                {
+                                    action = SettingsAction::Save;
+                                }
+                            });
+
+                            ui.add_space(9.0);
+                            let (status_text, status_color) = self.status_message();
+                            status_line(ui, &status_text, status_color);
+                            ui.add_space(if compact { 10.0 } else { 16.0 });
+
+                            let save_enabled = self.is_path_dirty();
+                            ui.allocate_ui_with_layout(
+                                vec2(ui.available_width(), 42.0),
+                                Layout::right_to_left(Align::Center),
+                                |ui| {
+                                    if action_button(
+                                        ui,
+                                        Id::unique(SAVE_BUTTON_ID),
+                                        "保存路径",
+                                        ButtonKind::Primary,
+                                        save_enabled,
+                                    ) {
+                                        action = SettingsAction::Save;
+                                    }
+                                    if action_button(
+                                        ui,
+                                        Id::unique(REDETECT_BUTTON_ID),
+                                        "重新检测",
+                                        ButtonKind::Secondary,
+                                        true,
+                                    ) {
+                                        action = SettingsAction::Redetect;
+                                    }
+                                },
+                            );
+
+                            ui.add_space(if compact { 14.0 } else { 20.0 });
+                            let (divider_rect, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 1.0),
+                                Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                divider_rect,
+                                CornerRadius::ZERO,
+                                theme::DIVIDER,
+                            );
+                            ui.add_space(if compact { 10.0 } else { 16.0 });
+                            ui.label(
+                                RichText::new("自动检测结果")
+                                    .font(theme::bold(13.0))
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                            ui.add_space(7.0);
+                            match &self.auto_detected {
+                                Some(auto_path) => {
+                                    Frame::new()
+                                        .fill(theme::FIELD_BG)
+                                        .corner_radius(CornerRadius::same(10))
+                                        .inner_margin(Margin::symmetric(12, 10))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(auto_path)
+                                                        .font(theme::regular(13.0))
+                                                        .color(theme::TEXT_SECONDARY),
+                                                )
+                                                .wrap_mode(TextWrapMode::Wrap)
+                                                .selectable(true),
+                                            );
+                                        });
+                                }
+                                None => {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(
+                                                "未检测到星露谷。你可以在上方手动填写游戏根目录。",
+                                            )
+                                            .font(theme::regular(13.0))
+                                            .color(theme::TEXT_MUTED),
+                                        )
+                                        .wrap_mode(TextWrapMode::Wrap),
+                                    );
+                                }
                             }
-                        }
+                        });
+                        ui.add_space(if compact { 10.0 } else { 16.0 });
+                        self.smapi_card(ui, compact);
+                        ui.add_space(if compact { 10.0 } else { 18.0 });
                     });
             },
         );
@@ -956,6 +984,93 @@ impl LmmApp {
             SettingsAction::Redetect => self.redetect_path(),
             SettingsAction::None => {}
         }
+    }
+
+    fn smapi_card(&self, ui: &mut Ui, compact: bool) {
+        let smapi = self.smapi.as_ref();
+        let installed = smapi.is_some_and(|info| info.installed);
+        let unavailable_badge = (
+            "待检测",
+            Color32::from_rgb(103, 114, 137),
+            Color32::from_rgb(241, 243, 248),
+            Color32::from_rgb(148, 158, 177),
+        );
+        let installed_badge = (
+            "已安装",
+            theme::SUCCESS,
+            Color32::from_rgb(232, 247, 241),
+            Color32::from_rgb(34, 166, 123),
+        );
+        let caption = match smapi {
+            None => "请先设置有效的星露谷路径。",
+            Some(info) if info.installed => "已安装，可正常加载模组。",
+            Some(_) => "未检测到 SMAPI，安装后即可使用。",
+        };
+
+        settings_card_frame(compact).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
+                let painter = ui.painter();
+                let (icon_background, icon_color) = if installed {
+                    (
+                        Color32::from_rgb(232, 247, 241),
+                        Color32::from_rgb(28, 152, 112),
+                    )
+                } else {
+                    (Color32::from_rgb(240, 238, 255), theme::ACCENT)
+                };
+                painter.rect_filled(icon_rect, CornerRadius::same(12), icon_background);
+                icons::paint_sparkle(painter, icon_rect.center(), 11.0, icon_color);
+
+                ui.add_space(2.0);
+                ui.vertical(|ui| {
+                    ui.add_space(1.0);
+                    ui.label(
+                        RichText::new("SMAPI 与游戏版本")
+                            .font(theme::bold(18.0))
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.add_space(2.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new(caption)
+                                .font(theme::regular(12.5))
+                                .color(theme::TEXT_SECONDARY),
+                        )
+                        .wrap_mode(TextWrapMode::Wrap),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if smapi.is_none() {
+                        let (label, foreground, background, dot) = unavailable_badge;
+                        pill_badge(ui, label, foreground, background, dot);
+                    } else if installed {
+                        let (label, foreground, background, dot) = installed_badge;
+                        pill_badge(ui, label, foreground, background, dot);
+                    } else {
+                        // 占位按钮：用户要求先只显示按钮，当前不执行任何安装操作。
+                        let _ = action_button(
+                            ui,
+                            Id::unique(SMAPI_INSTALL_BUTTON_ID),
+                            "安装 SMAPI",
+                            ButtonKind::Primary,
+                            true,
+                        );
+                    }
+                });
+            });
+
+            if let Some(info) = smapi.filter(|info| info.installed) {
+                ui.add_space(if compact { 10.0 } else { 14.0 });
+                let smapi_version = info.smapi_version.as_deref().unwrap_or("未知");
+                let game_version = info.game_version.as_deref().unwrap_or("未知");
+                ui.columns(2, |columns| {
+                    version_tile(&mut columns[0], "SMAPI 版本", smapi_version);
+                    version_tile(&mut columns[1], "游戏版本", game_version);
+                });
+            }
+        });
     }
 }
 
@@ -1024,8 +1139,42 @@ fn status_line(ui: &mut Ui, text: &str, color: Color32) {
     });
 }
 
-fn source_badge(ui: &mut Ui, source: PathSource) {
-    let (label, foreground, background, dot) = source.badge_style();
+fn settings_card_frame(compact: bool) -> Frame {
+    Frame::new()
+        .fill(theme::CARD_BG)
+        .stroke(Stroke::new(1.0, theme::CARD_BORDER))
+        .corner_radius(CornerRadius::same(24))
+        .inner_margin(Margin::same(if compact { 18 } else { 28 }))
+        .shadow(Shadow {
+            offset: [0, 18],
+            blur: 44,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(50, 58, 104, 22),
+        })
+}
+
+fn version_tile(ui: &mut Ui, label: &str, value: &str) {
+    Frame::new()
+        .fill(theme::FIELD_BG)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(label)
+                    .font(theme::regular(12.0))
+                    .color(theme::TEXT_MUTED),
+            );
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new(value)
+                    .font(theme::bold(16.0))
+                    .color(theme::TEXT_PRIMARY),
+            );
+        });
+}
+
+fn pill_badge(ui: &mut Ui, label: &str, foreground: Color32, background: Color32, dot: Color32) {
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), theme::regular(12.5), foreground);
@@ -1039,6 +1188,11 @@ fn source_badge(ui: &mut Ui, source: PathSource) {
         galley,
         foreground,
     );
+}
+
+fn source_badge(ui: &mut Ui, source: PathSource) {
+    let (label, foreground, background, dot) = source.badge_style();
+    pill_badge(ui, label, foreground, background, dot);
 }
 
 fn action_button(ui: &mut Ui, id: Id, label: &str, kind: ButtonKind, enabled: bool) -> bool {
@@ -1225,6 +1379,14 @@ mod tests {
         fs::create_dir_all(&game).expect("create game dir");
         fs::write(game.join("Stardew Valley.exe"), b"").expect("write fake exe");
         game.to_string_lossy().into_owned()
+    }
+
+    fn install_fake_smapi(game: &str) {
+        let game = Path::new(game);
+        let internal = game.join("smapi-internal");
+        fs::create_dir_all(&internal).expect("create smapi-internal");
+        fs::write(internal.join("config.json"), b"{}").expect("write fake smapi config");
+        fs::write(game.join("StardewModdingAPI.exe"), b"").expect("write fake smapi exe");
     }
 
     fn run_frame(
@@ -1420,6 +1582,9 @@ mod tests {
             "自动检测",
             "已自动检测，可直接修改并保存。",
             "自动检测结果",
+            "SMAPI 与游戏版本",
+            "未检测到 SMAPI，安装后即可使用。",
+            "安装 SMAPI",
             auto_path.as_str(),
         ] {
             assert!(
@@ -1431,6 +1596,124 @@ mod tests {
         assert!(ctx.read_response(Id::unique(PATH_INPUT_ID)).is_some());
         assert!(ctx.read_response(Id::unique(SAVE_BUTTON_ID)).is_some());
         assert!(ctx.read_response(Id::unique(REDETECT_BUTTON_ID)).is_some());
+        assert!(
+            ctx.read_response(Id::unique(SMAPI_INSTALL_BUTTON_ID))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn smapi_install_button_is_visible_but_does_nothing_yet() {
+        let temp = TempDir::new("smapi-placeholder");
+        let game = make_game_dir(&temp.0.join("game"));
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut app = LmmApp::from_paths(None, Some(game.clone()), None);
+        app.current = Page::Settings;
+
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 0.0);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "未检测到 SMAPI，安装后即可使用。")
+        );
+        assert!(texts.iter().any(|text| text == "安装 SMAPI"));
+        assert!(!texts.iter().any(|text| text == "SMAPI 版本"));
+        assert!(app.smapi.as_ref().is_some_and(|info| !info.installed));
+
+        let install_rect = ctx
+            .read_response(Id::unique(SMAPI_INSTALL_BUTTON_ID))
+            .expect("SMAPI install button")
+            .rect;
+        click_at(&ctx, &mut app, install_rect.center(), 1.0);
+        let texts_after = run_frame(&ctx, &mut app, Vec::new(), 2.0);
+
+        assert!(app.smapi.as_ref().is_some_and(|info| !info.installed));
+        assert_eq!(app.current_page(), Page::Settings);
+        assert_eq!(app.path_source, PathSource::Auto);
+        assert_eq!(app.path_input, game);
+        assert_eq!(app.applied_path.as_deref(), Some(game.as_str()));
+        assert_eq!(app.notice, None);
+        assert!(texts_after.iter().any(|text| text == "安装 SMAPI"));
+    }
+
+    #[test]
+    fn installed_smapi_shows_smapi_version_and_game_version() {
+        let temp = TempDir::new("smapi-installed");
+        let game = make_game_dir(&temp.0.join("game"));
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut app = LmmApp::from_paths(None, Some(game), None);
+        app.current = Page::Settings;
+        app.smapi = Some(stardew::SmapiInstallation {
+            installed: true,
+            smapi_version: Some("4.5.2".to_owned()),
+            game_version: Some("1.6.15.24356".to_owned()),
+        });
+
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 0.0);
+        for expected in [
+            "SMAPI 与游戏版本",
+            "已安装，可正常加载模组。",
+            "已安装",
+            "SMAPI 版本",
+            "游戏版本",
+            "4.5.2",
+            "1.6.15.24356",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing text {expected:?} in {texts:#?}"
+            );
+        }
+        assert!(
+            ctx.read_response(Id::unique(SMAPI_INSTALL_BUTTON_ID))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn changing_the_active_path_refreshes_smapi_status() {
+        let temp = TempDir::new("smapi-refresh");
+        let auto_path = make_game_dir(&temp.0.join("auto"));
+        let manual_path = make_game_dir(&temp.0.join("manual"));
+        install_fake_smapi(&manual_path);
+        let config_file = temp.0.join("config").join("game_path.txt");
+        let mut app = LmmApp::from_paths(Some(config_file), Some(auto_path.clone()), None);
+        assert!(app.smapi.as_ref().is_some_and(|info| !info.installed));
+
+        app.path_input = manual_path;
+        app.save_path();
+        assert!(app.smapi.as_ref().is_some_and(|info| info.installed));
+
+        app.path_input.clear();
+        app.save_path();
+        assert_eq!(app.path_source, PathSource::Auto);
+        assert_eq!(app.path_input, auto_path);
+        assert!(app.smapi.as_ref().is_some_and(|info| !info.installed));
+    }
+
+    #[test]
+    fn missing_game_path_waits_for_a_valid_directory_instead_of_installing() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut app = LmmApp {
+            current: Page::Settings,
+            ..LmmApp::default()
+        };
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 0.0);
+
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "请先设置有效的星露谷路径。")
+        );
+        assert!(texts.iter().any(|text| text == "待检测"));
+        assert!(!texts.iter().any(|text| text == "安装 SMAPI"));
+        assert!(
+            ctx.read_response(Id::unique(SMAPI_INSTALL_BUTTON_ID))
+                .is_none()
+        );
     }
 
     #[test]

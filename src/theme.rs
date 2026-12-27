@@ -4,7 +4,7 @@ use eframe::egui::{
     self, Color32, FontData, FontDefinitions, FontFamily, FontId, TextStyle, ThemePreference,
 };
 
-pub const SIDEBAR_WIDTH: f32 = 232.0;
+pub const SIDEBAR_WIDTH: f32 = 201.0;
 
 pub const SIDEBAR_BG: Color32 = Color32::from_rgb(20, 26, 43);
 pub const SIDEBAR_BORDER: Color32 = Color32::from_rgb(39, 48, 72);

@@ -13,6 +13,15 @@ const PATH_INPUT_ID: &str = "settings_path_input";
 const SAVE_BUTTON_ID: &str = "settings_save_button";
 const REDETECT_BUTTON_ID: &str = "settings_redetect_button";
 
+const SIDEBAR_GUTTER: f32 = 24.0;
+const BRAND_LOGO_SIZE: f32 = 44.0;
+const BRAND_TEXT_GAP: f32 = 15.0;
+const BRAND_SUBTITLE: &str = "星露谷mod管理器";
+const NAV_START_Y: f32 = 143.0;
+const NAV_ITEM_HEIGHT: f32 = 46.0;
+const NAV_ITEM_GAP: f32 = 6.0;
+const NAV_SIDE_MARGIN: f32 = 16.0;
+
 /// 左侧导航的全部页面。其他页面当前有意保持空白。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -416,8 +425,8 @@ impl LmmApp {
 
     fn brand(&self, painter: &egui::Painter, rect: Rect) {
         let logo = Rect::from_min_size(
-            pos2(rect.left() + 24.0, rect.top() + 28.0),
-            vec2(44.0, 44.0),
+            pos2(rect.left() + SIDEBAR_GUTTER, rect.top() + 28.0),
+            Vec2::splat(BRAND_LOGO_SIZE),
         );
 
         painter.add(
@@ -451,16 +460,16 @@ impl LmmApp {
         painter.circle_filled(logo.center() + vec2(11.5, -11.5), 2.2, theme::MINT);
 
         painter.text(
-            pos2(logo.right() + 14.0, rect.top() + 39.0),
+            pos2(logo.right() + BRAND_TEXT_GAP, rect.top() + 39.0),
             Align2::LEFT_CENTER,
             "LMM",
             theme::bold(25.0),
             Color32::from_rgb(246, 248, 253),
         );
         painter.text(
-            pos2(logo.right() + 15.0, rect.top() + 64.0),
+            pos2(logo.right() + BRAND_TEXT_GAP, rect.top() + 64.0),
             Align2::LEFT_CENTER,
-            "星露谷mod管理器",
+            BRAND_SUBTITLE,
             theme::regular(11.5),
             theme::SIDEBAR_MUTED,
         );
@@ -468,18 +477,18 @@ impl LmmApp {
 
     fn navigation(&mut self, ui: &mut Ui, painter: &egui::Painter, rect: Rect) {
         painter.text(
-            pos2(rect.left() + 30.0, rect.top() + 123.0),
+            pos2(rect.left() + SIDEBAR_GUTTER, rect.top() + 123.0),
             Align2::LEFT_CENTER,
             "导航",
             theme::regular(11.5),
             Color32::from_rgb(111, 124, 153),
         );
 
-        let item_size = vec2(rect.width() - 32.0, 46.0);
-        let mut y = rect.top() + 143.0;
+        let item_size = vec2(rect.width() - NAV_SIDE_MARGIN * 2.0, NAV_ITEM_HEIGHT);
+        let mut y = rect.top() + NAV_START_Y;
 
         for page in Page::ALL {
-            let item_rect = Rect::from_min_size(pos2(rect.left() + 16.0, y), item_size);
+            let item_rect = Rect::from_min_size(pos2(rect.left() + NAV_SIDE_MARGIN, y), item_size);
             let response = ui
                 .interact(
                     item_rect,
@@ -588,7 +597,7 @@ impl LmmApp {
                 text_color,
             );
 
-            y += item_size.y + 6.0;
+            y += NAV_ITEM_HEIGHT + NAV_ITEM_GAP;
         }
     }
 
@@ -1267,6 +1276,15 @@ mod tests {
         run_frame(ctx, app, Vec::new(), time + 0.25);
     }
 
+    fn nav_center(page: Page) -> Pos2 {
+        pos2(
+            theme::SIDEBAR_WIDTH / 2.0,
+            NAV_START_Y
+                + page.index() as f32 * (NAV_ITEM_HEIGHT + NAV_ITEM_GAP)
+                + NAV_ITEM_HEIGHT / 2.0,
+        )
+    }
+
     #[test]
     fn navigation_matches_the_requested_order() {
         let labels: Vec<&str> = Page::ALL.iter().map(|page| page.label()).collect();
@@ -1274,6 +1292,32 @@ mod tests {
             labels,
             ["首页", "管理", "游览", "下载", "备份", "关于", "设置"]
         );
+    }
+
+    #[test]
+    fn brand_padding_is_symmetric_within_a_compact_sidebar() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut app = LmmApp::default();
+        run_frame(&ctx, &mut app, Vec::new(), 0.0);
+        let subtitle_width = ctx.fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(
+                    BRAND_SUBTITLE.to_owned(),
+                    theme::regular(11.5),
+                    Color32::BLACK,
+                )
+                .size()
+                .x
+        });
+        let left_padding = SIDEBAR_GUTTER;
+        let right_padding = theme::SIDEBAR_WIDTH
+            - (SIDEBAR_GUTTER + BRAND_LOGO_SIZE + BRAND_TEXT_GAP + subtitle_width);
+        assert!(
+            (left_padding - right_padding).abs() <= 0.5,
+            "left={left_padding}, right={right_padding}"
+        );
+        const { assert!(theme::SIDEBAR_WIDTH <= 208.0) };
     }
 
     #[test]
@@ -1308,7 +1352,10 @@ mod tests {
 
     #[test]
     fn home_card_is_centered_in_the_content_area() {
-        let content = Rect::from_min_size(pos2(232.0, 0.0), vec2(888.0, 720.0));
+        let content = Rect::from_min_size(
+            pos2(theme::SIDEBAR_WIDTH, 0.0),
+            vec2(1120.0 - theme::SIDEBAR_WIDTH, 720.0),
+        );
         let card = home_card_rect(content);
         assert_eq!(card.center(), content.center());
         assert!(card.left() > content.left());
@@ -1328,8 +1375,7 @@ mod tests {
         assert!(home_texts.iter().any(|text| text == "欢迎使用"));
         assert!(home_texts.iter().any(|text| text == "祝您游玩愉快！"));
 
-        // “管理”位于第二项，中心点为 (116, 218)。
-        click_at(&ctx, &mut app, pos2(116.0, 218.0), 1.0);
+        click_at(&ctx, &mut app, nav_center(Page::Manage), 1.0);
         assert_eq!(app.current_page(), Page::Manage);
         let blank_texts = run_frame(&ctx, &mut app, Vec::new(), 2.0);
         assert!(blank_texts.iter().any(|text| text == "导航"));
@@ -1338,20 +1384,20 @@ mod tests {
         assert!(!blank_texts.iter().any(|text| text == "祝您游玩愉快！"));
 
         // 第 5 项是“备份”，第 6 项是“关于”。
-        click_at(&ctx, &mut app, pos2(116.0, 374.0), 2.5);
+        click_at(&ctx, &mut app, nav_center(Page::Backup), 2.5);
         assert_eq!(app.current_page(), Page::Backup);
-        click_at(&ctx, &mut app, pos2(116.0, 426.0), 3.0);
+        click_at(&ctx, &mut app, nav_center(Page::About), 3.0);
         assert_eq!(app.current_page(), Page::About);
 
         // 点击“首页”后欢迎内容恢复。
-        click_at(&ctx, &mut app, pos2(116.0, 166.0), 4.0);
+        click_at(&ctx, &mut app, nav_center(Page::Home), 4.0);
         assert_eq!(app.current_page(), Page::Home);
         let home_again = run_frame(&ctx, &mut app, Vec::new(), 5.0);
         assert!(home_again.iter().any(|text| text == "欢迎使用"));
         assert!(home_again.iter().any(|text| text == "祝您游玩愉快！"));
 
         // 最后一项“设置”不再是空白页。
-        click_at(&ctx, &mut app, pos2(116.0, 478.0), 6.0);
+        click_at(&ctx, &mut app, nav_center(Page::Settings), 6.0);
         assert_eq!(app.current_page(), Page::Settings);
         let settings_texts = run_frame(&ctx, &mut app, Vec::new(), 7.0);
         assert!(settings_texts.iter().any(|text| text == "设置"));

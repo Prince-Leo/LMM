@@ -1,0 +1,20 @@
+[package]
+name = "lmm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "LMM - 纯 Rust 编写的桌面应用界面"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+] }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = true

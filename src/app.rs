@@ -1,10 +1,17 @@
+use std::path::{Path, PathBuf};
+
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, Frame, Key, Pos2, Rect, Sense, Shadow, Stroke,
-    StrokeKind, Ui, Vec2, pos2, vec2,
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Key, Label, Layout, Margin,
+    Pos2, Rect, RichText, Sense, Shadow, Stroke, StrokeKind, TextEdit, TextWrapMode, Ui, Vec2,
+    pos2, vec2,
 };
 
 use crate::icons::{self, NavIcon};
-use crate::theme;
+use crate::{stardew, theme};
+
+const PATH_INPUT_ID: &str = "settings_path_input";
+const SAVE_BUTTON_ID: &str = "settings_save_button";
+const REDETECT_BUTTON_ID: &str = "settings_redetect_button";
 
 /// 左侧导航的全部页面。其他页面当前有意保持空白。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,22 +85,154 @@ impl Page {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathSource {
+    Auto,
+    Manual,
+    Missing,
+}
+
+impl PathSource {
+    fn badge_style(self) -> (&'static str, Color32, Color32, Color32) {
+        match self {
+            Self::Auto => (
+                "自动检测",
+                Color32::from_rgb(24, 132, 100),
+                Color32::from_rgb(232, 247, 241),
+                Color32::from_rgb(34, 166, 123),
+            ),
+            Self::Manual => (
+                "手动设置",
+                theme::ACCENT_DEEP,
+                Color32::from_rgb(239, 236, 255),
+                theme::ACCENT,
+            ),
+            Self::Missing => (
+                "未检测到",
+                Color32::from_rgb(166, 98, 18),
+                Color32::from_rgb(255, 243, 224),
+                Color32::from_rgb(221, 152, 58),
+            ),
+        }
+    }
+
+    fn caption(self) -> &'static str {
+        match self {
+            Self::Auto => "已自动检测，可直接修改并保存。",
+            Self::Manual => "当前为手动设置，可修改或重新检测。",
+            Self::Missing => "未自动检测到，请手动填写路径。",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SettingsNotice {
+    Saved,
+    SavedInvalid,
+    AutoApplied,
+    AutoMissing,
+    AutoMissingKeptManual,
+    RestoredAuto,
+    ClearedMissing,
+    SaveFailed(String),
+}
+
+impl SettingsNotice {
+    fn message(&self) -> (String, Color32) {
+        match self {
+            Self::Saved => (
+                "手动路径已保存，已找到星露谷游戏目录。".to_owned(),
+                theme::SUCCESS,
+            ),
+            Self::SavedInvalid => (
+                "路径已保存，但未找到星露谷游戏，请检查路径。".to_owned(),
+                theme::WARNING,
+            ),
+            Self::AutoApplied => (
+                "已重新检测并应用自动检测到的路径。".to_owned(),
+                theme::SUCCESS,
+            ),
+            Self::AutoMissing => (
+                "未检测到星露谷，请手动填写游戏根目录。".to_owned(),
+                theme::WARNING,
+            ),
+            Self::AutoMissingKeptManual => (
+                "未检测到新的星露谷路径，已保留当前路径。".to_owned(),
+                theme::WARNING,
+            ),
+            Self::RestoredAuto => ("已恢复使用自动检测到的路径。".to_owned(), theme::SUCCESS),
+            Self::ClearedMissing => (
+                "已清除手动路径，但未检测到星露谷，请手动填写。".to_owned(),
+                theme::WARNING,
+            ),
+            Self::SaveFailed(error) => (format!("保存失败：{error}"), theme::DANGER),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsAction {
+    None,
+    Save,
+    Redetect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ButtonKind {
+    Primary,
+    Secondary,
+}
+
 pub struct LmmApp {
     current: Page,
+    path_input: String,
+    applied_path: Option<String>,
+    auto_detected: Option<String>,
+    path_source: PathSource,
+    notice: Option<SettingsNotice>,
+    config_file: Option<PathBuf>,
 }
 
 impl Default for LmmApp {
     fn default() -> Self {
-        Self {
-            current: Page::Home,
-        }
+        Self::from_paths(None, None, None)
     }
 }
 
 impl LmmApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::configure(&cc.egui_ctx);
-        Self::default()
+        let config_file = stardew::config_file_path();
+        let manual_path = config_file
+            .as_deref()
+            .and_then(stardew::read_manual_path_from);
+        let auto_detected =
+            stardew::detect_stardew_path().map(|path| path.to_string_lossy().into_owned());
+        Self::from_paths(config_file, auto_detected, manual_path)
+    }
+
+    fn from_paths(
+        config_file: Option<PathBuf>,
+        auto_detected: Option<String>,
+        manual_path: Option<String>,
+    ) -> Self {
+        let manual_path = manual_path.filter(|path| !path.trim().is_empty());
+        let (applied_path, path_source, path_input) = match manual_path {
+            Some(path) => (Some(path.clone()), PathSource::Manual, path),
+            None => match auto_detected.clone() {
+                Some(path) => (Some(path.clone()), PathSource::Auto, path),
+                None => (None, PathSource::Missing, String::new()),
+            },
+        };
+        Self {
+            current: Page::Home,
+            path_input,
+            applied_path,
+            auto_detected,
+            path_source,
+            notice: None,
+            config_file,
+        }
     }
 
     #[cfg(test)]
@@ -110,6 +249,135 @@ impl LmmApp {
 
     fn select(&mut self, page: Page) {
         self.current = page;
+    }
+
+    fn is_path_dirty(&self) -> bool {
+        self.path_input.trim() != self.applied_path.as_deref().unwrap_or("")
+    }
+
+    fn status_message(&self) -> (String, Color32) {
+        if let Some(notice) = &self.notice {
+            return notice.message();
+        }
+
+        let cleaned = stardew::clean_user_path(&self.path_input);
+        if cleaned.is_empty() {
+            let message = if self.auto_detected.is_some() {
+                "留空并保存将恢复使用自动检测到的路径。"
+            } else {
+                "请输入星露谷游戏根目录，或点击“重新检测”。"
+            };
+            return (message.to_owned(), theme::TEXT_SECONDARY);
+        }
+
+        let valid = stardew::looks_like_game_dir(Path::new(&cleaned));
+        let dirty = self.is_path_dirty();
+        match (valid, dirty) {
+            (true, true) => (
+                "路径有效，已找到星露谷游戏目录。修改尚未保存。".to_owned(),
+                theme::ACCENT,
+            ),
+            (true, false) => ("已找到星露谷游戏目录。".to_owned(), theme::SUCCESS),
+            (false, true) => (
+                "未在该路径下找到星露谷游戏，请检查后再保存。".to_owned(),
+                theme::WARNING,
+            ),
+            (false, false) => (
+                "当前路径下未找到星露谷游戏，请检查或重新检测。".to_owned(),
+                theme::WARNING,
+            ),
+        }
+    }
+
+    /// 保存手动路径；留空保存时删除手动设置并恢复自动检测结果。
+    fn save_path(&mut self) {
+        if !self.is_path_dirty() {
+            return;
+        }
+
+        let cleaned = stardew::clean_user_path(&self.path_input);
+        if cleaned.is_empty() {
+            let Some(config_file) = &self.config_file else {
+                self.notice = Some(SettingsNotice::SaveFailed(
+                    "无法定位当前用户的配置目录。".to_owned(),
+                ));
+                return;
+            };
+            if let Err(error) = stardew::write_manual_path_to(config_file, None) {
+                self.notice = Some(SettingsNotice::SaveFailed(error.to_string()));
+                return;
+            }
+
+            match self.auto_detected.clone() {
+                Some(auto_path) => {
+                    self.path_input = auto_path.clone();
+                    self.applied_path = Some(auto_path);
+                    self.path_source = PathSource::Auto;
+                    self.notice = Some(SettingsNotice::RestoredAuto);
+                }
+                None => {
+                    self.path_input.clear();
+                    self.applied_path = None;
+                    self.path_source = PathSource::Missing;
+                    self.notice = Some(SettingsNotice::ClearedMissing);
+                }
+            }
+            return;
+        }
+
+        let save_result = match &self.config_file {
+            Some(config_file) => stardew::write_manual_path_to(config_file, Some(cleaned.as_str())),
+            None => Err(std::io::Error::other("无法定位当前用户的配置目录")),
+        };
+        match save_result {
+            Ok(()) => {
+                let valid = stardew::looks_like_game_dir(Path::new(&cleaned));
+                self.path_input = cleaned.clone();
+                self.applied_path = Some(cleaned);
+                self.path_source = PathSource::Manual;
+                self.notice = Some(if valid {
+                    SettingsNotice::Saved
+                } else {
+                    SettingsNotice::SavedInvalid
+                });
+            }
+            Err(error) => {
+                self.notice = Some(SettingsNotice::SaveFailed(error.to_string()));
+            }
+        }
+    }
+
+    fn redetect_path(&mut self) {
+        let detected =
+            stardew::detect_stardew_path().map(|path| path.to_string_lossy().into_owned());
+        self.apply_detection_result(detected);
+    }
+
+    /// 应用一次检测结果。检测成功会覆盖并清除手动设置；检测失败则保留手动路径。
+    fn apply_detection_result(&mut self, detected: Option<String>) {
+        self.auto_detected = detected.clone();
+        if let Some(auto_path) = detected {
+            let clear_result = match &self.config_file {
+                Some(config_file) => stardew::write_manual_path_to(config_file, None),
+                None => Ok(()),
+            };
+            self.path_input = auto_path.clone();
+            self.applied_path = Some(auto_path);
+            self.path_source = PathSource::Auto;
+            self.notice = Some(match clear_result {
+                Ok(()) => SettingsNotice::AutoApplied,
+                Err(error) => SettingsNotice::SaveFailed(format!(
+                    "已应用自动检测结果，但无法清除手动设置：{error}"
+                )),
+            });
+        } else if self.path_source == PathSource::Manual {
+            self.notice = Some(SettingsNotice::AutoMissingKeptManual);
+        } else {
+            self.path_input.clear();
+            self.applied_path = None;
+            self.path_source = PathSource::Missing;
+            self.notice = Some(SettingsNotice::AutoMissing);
+        }
     }
 
     fn sidebar(&mut self, ui: &mut Ui) {
@@ -451,16 +719,248 @@ impl LmmApp {
             theme::TEXT_SECONDARY,
         );
     }
+
+    fn settings(&mut self, ui: &mut Ui, rect: Rect) {
+        let painter = ui.painter().clone();
+        painter.circle_filled(
+            pos2(rect.right() - 12.0, rect.top() + 6.0),
+            214.0,
+            Color32::from_rgba_unmultiplied(108, 92, 238, 10),
+        );
+        painter.circle_stroke(
+            pos2(rect.left() + 32.0, rect.bottom() - 26.0),
+            154.0,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(108, 92, 238, 20)),
+        );
+        painter.circle_filled(
+            pos2(rect.left() + 170.0, rect.bottom() - 64.0),
+            5.0,
+            Color32::from_rgba_unmultiplied(108, 92, 238, 34),
+        );
+
+        let compact = rect.height() < 660.0 || rect.width() < 720.0;
+        let side_padding = if rect.width() < 620.0 { 28.0 } else { 48.0 };
+        let top_padding = if compact { 28.0 } else { 46.0 };
+        let width = (rect.width() - side_padding * 2.0).clamp(360.0, 720.0);
+        let container = Rect::from_min_size(
+            pos2(rect.center().x - width / 2.0, rect.top() + top_padding),
+            vec2(width, rect.height() - top_padding - 18.0),
+        );
+        let mut action = SettingsAction::None;
+
+        let _ = ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(container)
+                .layout(Layout::top_down(Align::LEFT)),
+            |ui| {
+                ui.set_width(width);
+                ui.label(
+                    RichText::new("设置")
+                        .font(theme::bold(30.0))
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("管理星露谷的游戏目录。")
+                        .font(theme::regular(14.0))
+                        .color(theme::TEXT_SECONDARY),
+                );
+                ui.add_space(if compact { 16.0 } else { 22.0 });
+
+                let card_margin = if compact { 22 } else { 28 };
+                Frame::new()
+                    .fill(theme::CARD_BG)
+                    .stroke(Stroke::new(1.0, theme::CARD_BORDER))
+                    .corner_radius(CornerRadius::same(24))
+                    .inner_margin(Margin::same(card_margin))
+                    .shadow(Shadow {
+                        offset: [0, 18],
+                        blur: 44,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(50, 58, 104, 22),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let source = self.path_source;
+
+                        ui.horizontal(|ui| {
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
+                            let painter = ui.painter();
+                            painter.rect_filled(
+                                icon_rect,
+                                CornerRadius::same(12),
+                                Color32::from_rgb(240, 238, 255),
+                            );
+                            icons::paint_folder_icon(painter, icon_rect.center(), theme::ACCENT);
+
+                            ui.add_space(2.0);
+                            ui.vertical(|ui| {
+                                ui.add_space(1.0);
+                                ui.label(
+                                    RichText::new("星露谷路径")
+                                        .font(theme::bold(18.0))
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                                ui.add_space(2.0);
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(source.caption())
+                                            .font(theme::regular(12.5))
+                                            .color(theme::TEXT_SECONDARY),
+                                    )
+                                    .wrap_mode(TextWrapMode::Wrap),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                source_badge(ui, source);
+                            });
+                        });
+
+                        ui.add_space(18.0);
+                        let input_id = Id::unique(PATH_INPUT_ID);
+                        let input_focused = ui.memory(|memory| memory.has_focus(input_id));
+                        let input_frame = Frame::new()
+                            .fill(if input_focused {
+                                theme::CARD_BG
+                            } else {
+                                theme::FIELD_BG
+                            })
+                            .stroke(Stroke::new(
+                                if input_focused { 1.5 } else { 1.0 },
+                                if input_focused {
+                                    theme::ACCENT
+                                } else {
+                                    theme::FIELD_BORDER
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::symmetric(14, 11));
+                        input_frame.show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let response = ui.add(
+                                TextEdit::singleline(&mut self.path_input)
+                                    .id(input_id)
+                                    .frame(Frame::NONE)
+                                    .font(theme::regular(15.0))
+                                    .text_color(theme::TEXT_PRIMARY)
+                                    .hint_text(
+                                        RichText::new("输入星露谷游戏根目录")
+                                            .font(theme::regular(15.0))
+                                            .color(theme::TEXT_MUTED),
+                                    )
+                                    .margin(Margin::ZERO)
+                                    .desired_width(f32::INFINITY)
+                                    .align(Align2::LEFT_CENTER)
+                                    .char_limit(2048),
+                            );
+                            if response.changed() {
+                                self.notice = None;
+                            }
+                            let enter_pressed = ui.input(|input| input.key_pressed(Key::Enter));
+                            if enter_pressed && (response.has_focus() || response.lost_focus()) {
+                                action = SettingsAction::Save;
+                            }
+                        });
+
+                        ui.add_space(9.0);
+                        let (status_text, status_color) = self.status_message();
+                        status_line(ui, &status_text, status_color);
+                        ui.add_space(16.0);
+
+                        let save_enabled = self.is_path_dirty();
+                        ui.allocate_ui_with_layout(
+                            vec2(ui.available_width(), 42.0),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                if action_button(
+                                    ui,
+                                    Id::unique(SAVE_BUTTON_ID),
+                                    "保存路径",
+                                    ButtonKind::Primary,
+                                    save_enabled,
+                                ) {
+                                    action = SettingsAction::Save;
+                                }
+                                if action_button(
+                                    ui,
+                                    Id::unique(REDETECT_BUTTON_ID),
+                                    "重新检测",
+                                    ButtonKind::Secondary,
+                                    true,
+                                ) {
+                                    action = SettingsAction::Redetect;
+                                }
+                            },
+                        );
+
+                        ui.add_space(20.0);
+                        let (divider_rect, _) =
+                            ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(divider_rect, CornerRadius::ZERO, theme::DIVIDER);
+                        ui.add_space(16.0);
+                        ui.label(
+                            RichText::new("自动检测结果")
+                                .font(theme::bold(13.0))
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.add_space(7.0);
+                        match &self.auto_detected {
+                            Some(auto_path) => {
+                                Frame::new()
+                                    .fill(theme::FIELD_BG)
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(auto_path)
+                                                    .font(theme::regular(13.0))
+                                                    .color(theme::TEXT_SECONDARY),
+                                            )
+                                            .wrap_mode(TextWrapMode::Wrap)
+                                            .selectable(true),
+                                        );
+                                    });
+                            }
+                            None => {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(
+                                            "未检测到星露谷。你可以在上方手动填写游戏根目录。",
+                                        )
+                                        .font(theme::regular(13.0))
+                                        .color(theme::TEXT_MUTED),
+                                    )
+                                    .wrap_mode(TextWrapMode::Wrap),
+                                );
+                            }
+                        }
+                    });
+            },
+        );
+
+        match action {
+            SettingsAction::Save => self.save_path(),
+            SettingsAction::Redetect => self.redetect_path(),
+            SettingsAction::None => {}
+        }
+    }
 }
 
 impl LmmApp {
     /// 供 eframe 和无窗口的 egui 测试共同使用的界面入口。
     fn show_ui(&mut self, ui: &mut Ui) {
-        if ui.input(|input| input.key_pressed(Key::ArrowDown)) {
-            self.step_page(1);
-        }
-        if ui.input(|input| input.key_pressed(Key::ArrowUp)) {
-            self.step_page(-1);
+        let editing_path = ui.memory(|memory| memory.has_focus(Id::unique(PATH_INPUT_ID)));
+        if !editing_path {
+            if ui.input(|input| input.key_pressed(Key::ArrowDown)) {
+                self.step_page(1);
+            }
+            if ui.input(|input| input.key_pressed(Key::ArrowUp)) {
+                self.step_page(-1);
+            }
         }
 
         egui::Panel::left("navigation")
@@ -473,10 +973,13 @@ impl LmmApp {
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(theme::CONTENT_BG))
             .show(ui, |ui| {
-                if self.current == Page::Home {
-                    self.home(ui, ui.max_rect());
+                let rect = ui.max_rect();
+                match self.current {
+                    Page::Home => self.home(ui, rect),
+                    Page::Settings => self.settings(ui, rect),
+                    _ => {}
                 }
-                // 其余页面目前保持空白，仅保留背景。
+                // 管理、游览、下载、备份、关于目前保持空白，仅保留背景。
             });
     }
 }
@@ -498,6 +1001,161 @@ fn home_card_rect(content: Rect) -> Rect {
         .min(content.width() - 32.0);
     let height = 360.0_f32.min(content.height() - 48.0);
     Rect::from_center_size(content.center(), vec2(width, height))
+}
+
+fn status_line(ui: &mut Ui, text: &str, color: Color32) {
+    ui.horizontal(|ui| {
+        let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
+        ui.painter()
+            .circle_filled(pos2(dot_rect.left() + 4.0, dot_rect.center().y), 3.0, color);
+        ui.add(
+            Label::new(RichText::new(text).font(theme::regular(13.0)).color(color))
+                .wrap_mode(TextWrapMode::Wrap),
+        );
+    });
+}
+
+fn source_badge(ui: &mut Ui, source: PathSource) {
+    let (label, foreground, background, dot) = source.badge_style();
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), theme::regular(12.5), foreground);
+    let width = 12.0 + 6.0 + 6.0 + galley.size().x + 12.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(14), background);
+    painter.circle_filled(pos2(rect.left() + 13.0, rect.center().y), 3.0, dot);
+    painter.galley(
+        pos2(rect.left() + 22.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        foreground,
+    );
+}
+
+fn action_button(ui: &mut Ui, id: Id, label: &str, kind: ButtonKind, enabled: bool) -> bool {
+    let desired = vec2(
+        match kind {
+            ButtonKind::Primary => 112.0,
+            ButtonKind::Secondary => 104.0,
+        },
+        42.0,
+    );
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(rect, id, sense);
+    let response = if enabled {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
+    };
+
+    let keyboard_activate = enabled
+        && response.has_focus()
+        && ui.input(|input| input.key_pressed(Key::Enter) || input.key_pressed(Key::Space));
+    let clicked = enabled && (response.clicked() || keyboard_activate);
+    let hover_t = ui.ctx().animate_bool_with_time(
+        response.id.with("hover"),
+        enabled && response.hovered(),
+        0.10,
+    );
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let painter = ui.painter();
+    let radius: u8 = 11;
+
+    match kind {
+        ButtonKind::Primary if enabled => {
+            if hover_t > 0.01 {
+                painter.add(
+                    Shadow {
+                        offset: [0, 6],
+                        blur: 16,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(
+                            78,
+                            63,
+                            208,
+                            (58.0 * hover_t).round() as u8,
+                        ),
+                    }
+                    .as_shape(rect, CornerRadius::same(radius)),
+                );
+            }
+            let fill = if pressed {
+                theme::ACCENT_DEEP
+            } else {
+                theme::mix(theme::ACCENT, theme::ACCENT_LIGHT, hover_t * 0.45)
+            };
+            painter.rect_filled(rect, CornerRadius::same(radius), fill);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(radius),
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                label,
+                theme::bold(14.0),
+                Color32::WHITE,
+            );
+        }
+        ButtonKind::Primary => {
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(radius),
+                Color32::from_rgb(217, 221, 234),
+            );
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                label,
+                theme::bold(14.0),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+            );
+        }
+        ButtonKind::Secondary => {
+            let mut fill = theme::mix(Color32::WHITE, Color32::from_rgb(242, 244, 250), hover_t);
+            if pressed {
+                fill = Color32::from_rgb(235, 238, 248);
+            }
+            painter.rect_filled(rect, CornerRadius::same(radius), fill);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(radius),
+                Stroke::new(
+                    1.0,
+                    theme::mix(
+                        theme::FIELD_BORDER,
+                        Color32::from_rgb(196, 203, 222),
+                        hover_t,
+                    ),
+                ),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                label,
+                theme::regular(14.0),
+                theme::TEXT_PRIMARY,
+            );
+        }
+    }
+
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect.expand(2.0),
+            CornerRadius::same(radius + 2),
+            Stroke::new(1.5, Color32::from_rgba_unmultiplied(132, 117, 250, 180)),
+            StrokeKind::Outside,
+        );
+    }
+    clicked
 }
 
 /// “欢迎使用LMM”：中文使用主文字色，“LMM”使用品牌强调色，整体水平居中。
@@ -522,6 +1180,43 @@ fn paint_welcome_title(painter: &egui::Painter, center: Pos2) {
 mod tests {
     use super::*;
     use eframe::egui::{Event, Modifiers, PointerButton, RawInput};
+    use std::{
+        fs,
+        sync::atomic::{AtomicU64, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos());
+            let path = std::env::temp_dir().join(format!(
+                "lmm-app-test-{}-{label}-{nonce}-{}",
+                std::process::id(),
+                NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_game_dir(root: &Path) -> String {
+        let game = root.join(stardew::STARDEW_FOLDER);
+        fs::create_dir_all(&game).expect("create game dir");
+        fs::write(game.join("Stardew Valley.exe"), b"").expect("write fake exe");
+        game.to_string_lossy().into_owned()
+    }
 
     fn run_frame(
         ctx: &egui::Context,
@@ -654,5 +1349,252 @@ mod tests {
         let home_again = run_frame(&ctx, &mut app, Vec::new(), 5.0);
         assert!(home_again.iter().any(|text| text == "欢迎使用"));
         assert!(home_again.iter().any(|text| text == "祝您游玩愉快！"));
+
+        // 最后一项“设置”不再是空白页。
+        click_at(&ctx, &mut app, pos2(116.0, 478.0), 6.0);
+        assert_eq!(app.current_page(), Page::Settings);
+        let settings_texts = run_frame(&ctx, &mut app, Vec::new(), 7.0);
+        assert!(settings_texts.iter().any(|text| text == "设置"));
+        assert!(settings_texts.iter().any(|text| text == "星露谷路径"));
+    }
+
+    #[test]
+    fn settings_page_shows_the_detected_path_and_editable_field() {
+        let temp = TempDir::new("settings-ui");
+        let auto_path = make_game_dir(&temp.0.join("auto"));
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut app = LmmApp::from_paths(None, Some(auto_path.clone()), None);
+        app.current = Page::Settings;
+
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 0.0);
+        for expected in [
+            "设置",
+            "星露谷路径",
+            "自动检测",
+            "已自动检测，可直接修改并保存。",
+            "自动检测结果",
+            auto_path.as_str(),
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing text {expected:?} in {texts:#?}"
+            );
+        }
+        assert_eq!(app.path_source, PathSource::Auto);
+        assert!(ctx.read_response(Id::unique(PATH_INPUT_ID)).is_some());
+        assert!(ctx.read_response(Id::unique(SAVE_BUTTON_ID)).is_some());
+        assert!(ctx.read_response(Id::unique(REDETECT_BUTTON_ID)).is_some());
+    }
+
+    #[test]
+    fn saving_manual_path_persists_and_empty_input_restores_auto() {
+        let temp = TempDir::new("settings-save");
+        let auto_path = make_game_dir(&temp.0.join("auto"));
+        let manual_path = make_game_dir(&temp.0.join("manual"));
+        let config_file = temp.0.join("config").join("game_path.txt");
+        let mut app = LmmApp::from_paths(Some(config_file.clone()), Some(auto_path.clone()), None);
+
+        app.path_input = format!("  \"{manual_path}\"  ");
+        assert!(app.is_path_dirty());
+        app.save_path();
+        assert_eq!(app.path_source, PathSource::Manual);
+        assert_eq!(app.path_input, manual_path);
+        assert_eq!(app.applied_path.as_deref(), Some(manual_path.as_str()));
+        assert_eq!(app.notice, Some(SettingsNotice::Saved));
+        assert_eq!(
+            stardew::read_manual_path_from(&config_file).as_deref(),
+            Some(manual_path.as_str())
+        );
+
+        app.path_input.clear();
+        app.save_path();
+        assert_eq!(app.path_source, PathSource::Auto);
+        assert_eq!(app.path_input, auto_path);
+        assert_eq!(app.applied_path.as_deref(), Some(auto_path.as_str()));
+        assert_eq!(app.notice, Some(SettingsNotice::RestoredAuto));
+        assert_eq!(stardew::read_manual_path_from(&config_file), None);
+
+        let invalid_path = temp.0.join("not-a-game").to_string_lossy().into_owned();
+        app.path_input = invalid_path.clone();
+        app.save_path();
+        assert_eq!(app.path_source, PathSource::Manual);
+        assert_eq!(app.notice, Some(SettingsNotice::SavedInvalid));
+        assert_eq!(
+            stardew::read_manual_path_from(&config_file).as_deref(),
+            Some(invalid_path.as_str())
+        );
+    }
+
+    #[test]
+    fn redetection_replaces_manual_path_but_failure_keeps_it() {
+        let temp = TempDir::new("settings-redetect");
+        let old_auto = make_game_dir(&temp.0.join("auto-old"));
+        let new_auto = make_game_dir(&temp.0.join("auto-new"));
+        let manual_path = make_game_dir(&temp.0.join("manual"));
+        let config_file = temp.0.join("config").join("game_path.txt");
+        stardew::write_manual_path_to(&config_file, Some(&manual_path))
+            .expect("seed manual config");
+        let mut app = LmmApp::from_paths(
+            Some(config_file.clone()),
+            Some(old_auto),
+            Some(manual_path.clone()),
+        );
+
+        app.apply_detection_result(Some(new_auto.clone()));
+        assert_eq!(app.path_source, PathSource::Auto);
+        assert_eq!(app.path_input, new_auto);
+        assert_eq!(app.applied_path.as_deref(), Some(new_auto.as_str()));
+        assert_eq!(app.notice, Some(SettingsNotice::AutoApplied));
+        assert_eq!(stardew::read_manual_path_from(&config_file), None);
+
+        app.path_input = manual_path.clone();
+        app.save_path();
+        assert_eq!(app.path_source, PathSource::Manual);
+
+        app.apply_detection_result(None);
+        assert_eq!(app.path_source, PathSource::Manual);
+        assert_eq!(app.path_input, manual_path);
+        assert_eq!(app.notice, Some(SettingsNotice::AutoMissingKeptManual));
+        assert_eq!(
+            stardew::read_manual_path_from(&config_file).as_deref(),
+            Some(manual_path.as_str())
+        );
+    }
+
+    #[test]
+    fn editing_the_path_field_and_clicking_save_persists_the_manual_path() {
+        let temp = TempDir::new("settings-end-to-end");
+        let auto_path = make_game_dir(&temp.0.join("auto"));
+        let manual_path = make_game_dir(&temp.0.join("manual"));
+        let config_file = temp.0.join("config").join("game_path.txt");
+
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut app = LmmApp::from_paths(Some(config_file.clone()), Some(auto_path), None);
+        app.current = Page::Settings;
+        run_frame(&ctx, &mut app, Vec::new(), 0.0);
+
+        let input_rect = ctx
+            .read_response(Id::unique(PATH_INPUT_ID))
+            .expect("path field")
+            .rect;
+        click_at(&ctx, &mut app, input_rect.center(), 1.0);
+
+        let key = |key, modifiers, pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+
+        // 在输入框中按方向键不应该切换页面。
+        run_frame(
+            &ctx,
+            &mut app,
+            vec![key(Key::ArrowDown, Modifiers::NONE, true)],
+            2.10,
+        );
+        run_frame(
+            &ctx,
+            &mut app,
+            vec![key(Key::ArrowDown, Modifiers::NONE, false)],
+            2.15,
+        );
+        assert_eq!(app.current_page(), Page::Settings);
+
+        let select_all = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        run_frame(&ctx, &mut app, vec![key(Key::A, select_all, true)], 2.2);
+        run_frame(&ctx, &mut app, vec![key(Key::A, select_all, false)], 2.25);
+        run_frame(&ctx, &mut app, vec![Event::Text(manual_path.clone())], 3.0);
+        run_frame(&ctx, &mut app, Vec::new(), 3.1);
+        assert_eq!(app.path_input, manual_path);
+
+        let save_rect = ctx
+            .read_response(Id::unique(SAVE_BUTTON_ID))
+            .expect("save button")
+            .rect;
+        click_at(&ctx, &mut app, save_rect.center(), 4.0);
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 4.5);
+
+        assert_eq!(app.path_source, PathSource::Manual);
+        assert_eq!(app.applied_path.as_deref(), Some(manual_path.as_str()));
+        assert_eq!(app.notice, Some(SettingsNotice::Saved));
+        assert_eq!(
+            stardew::read_manual_path_from(&config_file).as_deref(),
+            Some(manual_path.as_str())
+        );
+        assert!(texts.iter().any(|text| text == "手动设置"));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "手动路径已保存，已找到星露谷游戏目录。")
+        );
+    }
+
+    #[test]
+    fn pressing_enter_in_the_path_field_saves_the_manual_path() {
+        let temp = TempDir::new("settings-enter");
+        let auto_path = make_game_dir(&temp.0.join("auto"));
+        let manual_path = make_game_dir(&temp.0.join("manual"));
+        let config_file = temp.0.join("config").join("game_path.txt");
+
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut app = LmmApp::from_paths(Some(config_file.clone()), Some(auto_path), None);
+        app.current = Page::Settings;
+        run_frame(&ctx, &mut app, Vec::new(), 0.0);
+
+        let input_rect = ctx
+            .read_response(Id::unique(PATH_INPUT_ID))
+            .expect("path field")
+            .rect;
+        click_at(&ctx, &mut app, input_rect.center(), 1.0);
+
+        let select_all = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        let key = |key, modifiers, pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        run_frame(&ctx, &mut app, vec![key(Key::A, select_all, true)], 2.0);
+        run_frame(&ctx, &mut app, vec![key(Key::A, select_all, false)], 2.05);
+        run_frame(&ctx, &mut app, vec![Event::Text(manual_path.clone())], 2.5);
+        run_frame(&ctx, &mut app, Vec::new(), 2.6);
+        assert_eq!(app.path_input, manual_path);
+
+        run_frame(
+            &ctx,
+            &mut app,
+            vec![key(Key::Enter, Modifiers::NONE, true)],
+            3.0,
+        );
+        run_frame(
+            &ctx,
+            &mut app,
+            vec![key(Key::Enter, Modifiers::NONE, false)],
+            3.05,
+        );
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 3.5);
+
+        assert_eq!(app.path_source, PathSource::Manual);
+        assert_eq!(app.applied_path.as_deref(), Some(manual_path.as_str()));
+        assert_eq!(app.notice, Some(SettingsNotice::Saved));
+        assert_eq!(
+            stardew::read_manual_path_from(&config_file).as_deref(),
+            Some(manual_path.as_str())
+        );
+        assert!(texts.iter().any(|text| text == "手动设置"));
     }
 }

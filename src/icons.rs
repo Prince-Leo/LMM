@@ -161,6 +161,30 @@ pub fn paint_nav_icon(
     }
 }
 
+/// 设置页“游戏路径”卡片使用的文件夹线性图标。
+pub fn paint_folder_icon(painter: &Painter, center: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.8, color);
+    let point = |x: f32, y: f32| center + vec2(x, y);
+    painter.add(Shape::line(
+        vec![
+            point(-10.0, -6.5),
+            point(-4.0, -6.5),
+            point(-1.8, -3.8),
+            point(10.0, -3.8),
+        ],
+        stroke,
+    ));
+    painter.add(Shape::line(
+        vec![
+            point(-10.0, -6.5),
+            point(-10.0, 8.2),
+            point(10.0, 8.2),
+            point(10.0, -3.8),
+        ],
+        stroke,
+    ));
+}
+
 /// 运行时绘制 64×64 应用图标，不依赖图片或额外解码库。
 pub fn app_icon() -> IconData {
     const SIZE: usize = 64;

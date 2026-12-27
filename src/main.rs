@@ -2,6 +2,7 @@
 
 mod app;
 mod icons;
+mod stardew;
 mod theme;
 
 use app::LmmApp;

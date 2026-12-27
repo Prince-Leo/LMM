@@ -18,11 +18,19 @@ pub const CARD_BORDER: Color32 = Color32::from_rgb(233, 237, 245);
 
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(27, 33, 52);
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(100, 110, 133);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(134, 144, 164);
 
 pub const ACCENT: Color32 = Color32::from_rgb(99, 84, 235);
 pub const ACCENT_LIGHT: Color32 = Color32::from_rgb(132, 117, 250);
 pub const ACCENT_DEEP: Color32 = Color32::from_rgb(83, 69, 218);
 pub const MINT: Color32 = Color32::from_rgb(174, 240, 225);
+
+pub const FIELD_BG: Color32 = Color32::from_rgb(248, 249, 252);
+pub const FIELD_BORDER: Color32 = Color32::from_rgb(220, 225, 236);
+pub const DIVIDER: Color32 = Color32::from_rgb(237, 240, 246);
+pub const SUCCESS: Color32 = Color32::from_rgb(28, 143, 108);
+pub const WARNING: Color32 = Color32::from_rgb(178, 108, 20);
+pub const DANGER: Color32 = Color32::from_rgb(190, 71, 77);
 
 const BOLD_FAMILY: &str = "LMM Bold";
 

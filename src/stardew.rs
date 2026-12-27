@@ -1,0 +1,538 @@
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+};
+
+pub const STARDEW_FOLDER: &str = "Stardew Valley";
+const STEAM_APP_ID: &str = "413150";
+
+/// 去掉用户输入两端的空白、BOM 和成对引号，得到可保存的路径文本。
+pub fn clean_user_path(raw: &str) -> String {
+    let mut text = raw.trim().trim_start_matches('\u{feff}').trim();
+    if text.len() >= 2
+        && ((text.starts_with('"') && text.ends_with('"'))
+            || (text.starts_with('\'') && text.ends_with('\'')))
+    {
+        text = &text[1..text.len() - 1];
+    }
+    text.trim().to_owned()
+}
+
+/// 通过游戏根目录中的可执行文件或内容目录判断路径是否有效。
+pub fn looks_like_game_dir(path: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+
+    const MARKERS: [&str; 4] = [
+        "Stardew Valley.exe",
+        "Stardew Valley.dll",
+        "StardewModdingAPI.exe",
+        "StardewModdingAPI",
+    ];
+    if MARKERS.iter().any(|marker| path.join(marker).is_file()) {
+        return true;
+    }
+
+    path.join("Stardew Valley.app")
+        .join("Contents")
+        .join("MacOS")
+        .join("Stardew Valley")
+        .is_file()
+        || path
+            .join("Contents")
+            .join("MacOS")
+            .join("Stardew Valley")
+            .is_file()
+}
+
+/// 自动查找星露谷：先检查 Steam（含多库目录），再检查常见的 GOG / Xbox 位置。
+pub fn detect_stardew_path() -> Option<PathBuf> {
+    for steam_root in steam_roots() {
+        if let Some(game_dir) = find_in_steam_root(&steam_root) {
+            return Some(game_dir);
+        }
+    }
+    other_game_candidates()
+        .into_iter()
+        .find(|candidate| looks_like_game_dir(candidate))
+}
+
+/// 从单个 Steam 根目录及其 libraryfolders.vdf 列出的库中寻找游戏。
+pub fn find_in_steam_root(steam_root: &Path) -> Option<PathBuf> {
+    steam_library_paths(steam_root)
+        .into_iter()
+        .find_map(|library| steam_library_game_path(&library))
+}
+
+fn steam_library_paths(steam_root: &Path) -> Vec<PathBuf> {
+    let mut libraries = vec![steam_root.to_path_buf()];
+    let library_folders = steam_root.join("steamapps").join("libraryfolders.vdf");
+    if let Ok(contents) = fs::read_to_string(library_folders) {
+        for library in parse_library_paths(&contents) {
+            if !libraries.contains(&library) {
+                libraries.push(library);
+            }
+        }
+    }
+    libraries
+}
+
+fn steam_library_game_path(library: &Path) -> Option<PathBuf> {
+    let steamapps = library.join("steamapps");
+    let manifest = steamapps.join(format!("appmanifest_{STEAM_APP_ID}.acf"));
+    let install_dir = fs::read_to_string(manifest)
+        .ok()
+        .and_then(|contents| find_install_dir(&contents))
+        .unwrap_or_else(|| STARDEW_FOLDER.to_owned());
+    let game_dir = steamapps.join("common").join(install_dir);
+    looks_like_game_dir(&game_dir).then_some(game_dir)
+}
+
+fn find_install_dir(manifest: &str) -> Option<String> {
+    let tokens = quoted_tokens(manifest);
+    tokens
+        .windows(2)
+        .find(|pair| pair[0].eq_ignore_ascii_case("installdir"))
+        .map(|pair| pair[1].clone())
+        .filter(|name| is_plain_folder_name(name))
+}
+
+fn is_plain_folder_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':'])
+}
+
+fn parse_library_paths(contents: &str) -> Vec<PathBuf> {
+    let tokens = quoted_tokens(contents);
+    let mut libraries = Vec::new();
+    let mut index = 0;
+
+    while index + 1 < tokens.len() {
+        let key = tokens[index].trim();
+        let value = tokens[index + 1].trim();
+        if key.eq_ignore_ascii_case("path") {
+            if !value.is_empty() {
+                libraries.push(PathBuf::from(value));
+            }
+            index += 2;
+        } else if key.parse::<u32>().is_ok() && (value.contains('\\') || value.contains('/')) {
+            // 旧版 libraryfolders.vdf 直接使用 "1" "D:\\SteamLibrary"。
+            libraries.push(PathBuf::from(value));
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    libraries
+}
+
+/// 提取 VDF 中的带引号字符串，并处理 \\ 与 \" 转义。
+fn quoted_tokens(contents: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut chars = contents.chars();
+    while let Some(character) = chars.next() {
+        if character != '"' {
+            continue;
+        }
+
+        let mut token = String::new();
+        let mut escaped = false;
+        for inner in chars.by_ref() {
+            if escaped {
+                match inner {
+                    'n' => token.push('\n'),
+                    't' => token.push('\t'),
+                    '"' => token.push('"'),
+                    '\\' => token.push('\\'),
+                    other => token.push(other),
+                }
+                escaped = false;
+            } else if inner == '\\' {
+                escaped = true;
+            } else if inner == '"' {
+                break;
+            } else {
+                token.push(inner);
+            }
+        }
+        tokens.push(token);
+    }
+    tokens
+}
+
+fn steam_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        for (key, value) in [
+            ("HKCU\\Software\\Valve\\Steam", "SteamPath"),
+            ("HKLM\\SOFTWARE\\WOW6432Node\\Valve\\Steam", "InstallPath"),
+            ("HKLM\\SOFTWARE\\Valve\\Steam", "InstallPath"),
+        ] {
+            if let Some(path) = query_registry_string(key, value) {
+                push_unique(&mut roots, PathBuf::from(path));
+            }
+        }
+        for variable in ["ProgramFiles(x86)", "ProgramFiles"] {
+            if let Some(base) = env::var_os(variable) {
+                push_unique(&mut roots, PathBuf::from(base).join("Steam"));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(data_home) = env::var_os("XDG_DATA_HOME") {
+            push_unique(&mut roots, PathBuf::from(data_home).join("Steam"));
+        }
+        if let Some(home) = env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            for relative in [
+                ".steam/steam",
+                ".local/share/Steam",
+                ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+            ] {
+                push_unique(&mut roots, home.join(relative));
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = env::var_os("HOME") {
+            push_unique(
+                &mut roots,
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Steam"),
+            );
+        }
+    }
+
+    roots
+}
+
+fn other_game_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        for variable in ["ProgramFiles(x86)", "ProgramFiles"] {
+            if let Some(base) = env::var_os(variable) {
+                push_unique(
+                    &mut candidates,
+                    PathBuf::from(base)
+                        .join("GOG Galaxy")
+                        .join("Games")
+                        .join(STARDEW_FOLDER),
+                );
+            }
+        }
+        push_unique(
+            &mut candidates,
+            PathBuf::from(r"C:\GOG Games").join(STARDEW_FOLDER),
+        );
+        push_unique(
+            &mut candidates,
+            PathBuf::from(r"C:\XboxGames")
+                .join(STARDEW_FOLDER)
+                .join("Content"),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(home) = env::var_os("HOME") {
+            push_unique(
+                &mut candidates,
+                PathBuf::from(home).join("GOG Games").join(STARDEW_FOLDER),
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        push_unique(
+            &mut candidates,
+            PathBuf::from("/Applications").join("Stardew Valley.app"),
+        );
+    }
+
+    candidates
+}
+
+fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    if !path.as_os_str().is_empty() && !paths.contains(&path) {
+        paths.push(path);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn query_registry_string(key: &str, value: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = std::process::Command::new("reg")
+        .args(["query", key, "/v", value])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_reg_query_output(&String::from_utf8_lossy(&output.stdout), value)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_reg_query_output(output: &str, value_name: &str) -> Option<String> {
+    for line in output.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix(value_name) else {
+            continue;
+        };
+        if !rest.chars().next().is_some_and(char::is_whitespace) {
+            continue;
+        }
+        let rest = rest.trim_start();
+        let rest = rest
+            .strip_prefix("REG_SZ")
+            .or_else(|| rest.strip_prefix("REG_EXPAND_SZ"))?
+            .trim();
+        if !rest.is_empty() {
+            return Some(rest.to_owned());
+        }
+    }
+    None
+}
+
+/// 手动设置保存在当前用户的应用配置目录，不影响游戏安装目录。
+pub fn config_file_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let base = env::var_os("APPDATA").map(PathBuf::from).or_else(|| {
+            env::var_os("USERPROFILE")
+                .map(|home| PathBuf::from(home).join("AppData").join("Roaming"))
+        })?;
+        Some(base.join("LMM").join("game_path.txt"))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let base = env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+        Some(base.join("LMM").join("game_path.txt"))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let home = PathBuf::from(env::var_os("HOME")?);
+        Some(
+            home.join("Library")
+                .join("Application Support")
+                .join("LMM")
+                .join("game_path.txt"),
+        )
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+pub fn read_manual_path_from(file: &Path) -> Option<String> {
+    let contents = fs::read_to_string(file).ok()?;
+    let cleaned = clean_user_path(&contents);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// 传入 None 或空路径时删除手动设置，恢复使用自动检测结果。
+pub fn write_manual_path_to(file: &Path, raw_path: Option<&str>) -> io::Result<()> {
+    let cleaned = raw_path.map(clean_user_path).unwrap_or_default();
+    if cleaned.is_empty() {
+        return match fs::remove_file(file) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        };
+    }
+
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(file, format!("{cleaned}\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::atomic::{AtomicU64, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use super::*;
+
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos());
+            let path = env::temp_dir().join(format!(
+                "lmm-test-{}-{label}-{nonce}-{}",
+                std::process::id(),
+                NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_file(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent dir");
+        }
+        fs::write(path, b"").expect("write temp file");
+    }
+
+    fn make_game_dir(root: &Path) -> PathBuf {
+        let game = root.join("common").join(STARDEW_FOLDER);
+        write_file(&game.join("Stardew Valley.exe"));
+        game
+    }
+
+    #[test]
+    fn user_path_is_trimmed_and_unquoted() {
+        assert_eq!(
+            clean_user_path("  \u{feff}\"E:\\SteamLibrary\\Stardew Valley\"  \r\n"),
+            "E:\\SteamLibrary\\Stardew Valley"
+        );
+        assert_eq!(
+            clean_user_path("  'D:\\Games\\Stardew Valley' "),
+            "D:\\Games\\Stardew Valley"
+        );
+        assert_eq!(clean_user_path("   "), "");
+    }
+
+    #[test]
+    fn game_directory_needs_a_known_game_marker() {
+        let temp = TempDir::new("markers");
+        assert!(!looks_like_game_dir(&temp.0));
+
+        let game = temp.0.join("Stardew Valley");
+        fs::create_dir_all(&game).expect("create game dir");
+        assert!(!looks_like_game_dir(&game));
+
+        write_file(&game.join("Stardew Valley.exe"));
+        assert!(looks_like_game_dir(&game));
+    }
+
+    #[test]
+    fn library_parser_supports_modern_and_legacy_vdf() {
+        let modern = r#"
+            "libraryfolders"
+            {
+                "0"
+                {
+                    "path" "D:\\SteamLibrary"
+                    "apps" { "413150" "691846347" }
+                }
+                "1"
+                {
+                    "path" "E:\\Games\\Steam"
+                }
+            }
+        "#;
+        assert_eq!(
+            parse_library_paths(modern),
+            vec![
+                PathBuf::from(r"D:\SteamLibrary"),
+                PathBuf::from(r"E:\Games\Steam")
+            ]
+        );
+
+        let legacy = r#"
+            "libraryfolders"
+            {
+                "1" "F:\\SteamLibrary"
+                "2" "G:\\SteamLibrary"
+            }
+        "#;
+        assert_eq!(
+            parse_library_paths(legacy),
+            vec![
+                PathBuf::from(r"F:\SteamLibrary"),
+                PathBuf::from(r"G:\SteamLibrary")
+            ]
+        );
+    }
+
+    #[test]
+    fn steam_root_finds_game_in_a_secondary_library() {
+        let temp = TempDir::new("steam");
+        let steam_root = temp.0.join("steam");
+        let library = temp.0.join("second-library");
+        let game = make_game_dir(&library.join("steamapps"));
+
+        let escaped_library = library.to_string_lossy().replace('\\', "\\\\");
+        let vdf = format!(
+            "\"libraryfolders\"\n{{\n    \"0\"\n    {{\n        \"path\" \"{escaped_library}\"\n    }}\n}}\n"
+        );
+        write_file(&steam_root.join("steamapps").join("libraryfolders.vdf"));
+        fs::write(steam_root.join("steamapps").join("libraryfolders.vdf"), vdf).expect("write vdf");
+
+        assert_eq!(find_in_steam_root(&steam_root), Some(game));
+    }
+
+    #[test]
+    fn manifest_install_dir_uses_a_safe_plain_folder_name() {
+        let manifest =
+            "\"AppState\"\n{\n    \"appid\" \"413150\"\n    \"installdir\" \"Stardew Valley\"\n}\n";
+        assert_eq!(find_install_dir(manifest).as_deref(), Some(STARDEW_FOLDER));
+
+        let unsafe_manifest = "\"AppState\" { \"installdir\" \"..\\\\Other\" }";
+        assert_eq!(find_install_dir(unsafe_manifest), None);
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    #[test]
+    fn registry_query_output_extracts_steam_path() {
+        let output = "HKEY_CURRENT_USER\\Software\\Valve\\Steam\r\n    SteamPath    REG_SZ    d:/soft/steam\r\n\r\nEnd of search: 1 match(s) found.\r\n";
+        assert_eq!(
+            parse_reg_query_output(output, "SteamPath").as_deref(),
+            Some("d:/soft/steam")
+        );
+        assert_eq!(parse_reg_query_output(output, "InstallPath"), None);
+    }
+
+    #[test]
+    fn manual_path_round_trips_and_can_be_removed() {
+        let temp = TempDir::new("config");
+        let config = temp.0.join("LMM").join("game_path.txt");
+        assert_eq!(read_manual_path_from(&config), None);
+
+        write_manual_path_to(&config, Some("  \"E:\\SteamLibrary\\Stardew Valley\"  "))
+            .expect("save manual path");
+        assert_eq!(
+            read_manual_path_from(&config).as_deref(),
+            Some(r"E:\SteamLibrary\Stardew Valley")
+        );
+
+        write_manual_path_to(&config, None).expect("remove manual path");
+        assert!(!config.exists());
+        assert_eq!(read_manual_path_from(&config), None);
+        write_manual_path_to(&config, None).expect("removing a missing file is fine");
+    }
+}

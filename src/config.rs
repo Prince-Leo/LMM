@@ -23,6 +23,14 @@ pub fn ensure_manager_dir() -> Result<PathBuf, String> {
     Ok(base)
 }
 
+/// 已下载模组的保存目录：`文档\LMManager\Downloads`。
+pub fn ensure_downloads_dir() -> Result<PathBuf, String> {
+    let directory = ensure_manager_dir()?.join("Downloads");
+    fs::create_dir_all(&directory)
+        .map_err(|error| format!("无法创建 Downloads 文件夹：{error}"))?;
+    Ok(directory)
+}
+
 /// 迁移旧版本保存在应用配置目录中的游戏路径和 Nexus API Key。
 pub fn migrate_legacy_files() {
     let Some(legacy) = legacy_directory() else {

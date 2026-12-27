@@ -3,8 +3,10 @@
 mod app;
 mod browse;
 mod config;
+mod downloads;
 mod icons;
 mod installer;
+mod nxm;
 mod stardew;
 mod theme;
 
@@ -12,6 +14,9 @@ use app::LmmApp;
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    if nxm::initialize() == nxm::StartupMode::Forwarded {
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("LMM")

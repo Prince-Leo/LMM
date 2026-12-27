@@ -1850,7 +1850,7 @@ fn link_label(ui: &mut Ui, text: &str, color: Color32) -> bool {
     .clicked()
 }
 
-fn small_button(ui: &mut Ui, id: Id, label: &str, enabled: bool) -> bool {
+pub(crate) fn small_button(ui: &mut Ui, id: Id, label: &str, enabled: bool) -> bool {
     let font = theme::regular(TOOLBAR_FONT_SIZE);
     let galley = ui
         .painter()

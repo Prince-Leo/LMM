@@ -14,8 +14,9 @@ use crate::icons::{self, NavIcon};
 use crate::{
     browse::{BrowseState, NexusKeySettings},
     config,
+    downloads::DownloadManager,
     installer::{self, InstallerEvent, InstallerOutcome, InstallerProgress},
-    stardew, theme,
+    nxm, stardew, theme,
 };
 
 const PATH_INPUT_ID: &str = "settings_path_input";
@@ -296,6 +297,7 @@ pub struct LmmApp {
     next_smapi_scan: Option<Instant>,
     browse: BrowseState,
     nexus_key: NexusKeySettings,
+    downloads: DownloadManager,
 }
 
 impl Default for LmmApp {
@@ -317,6 +319,13 @@ impl LmmApp {
             stardew::detect_stardew_path().map(|path| path.to_string_lossy().into_owned());
         let mut app = Self::from_paths(config_file, auto_detected, manual_path);
         app.nexus_key = NexusKeySettings::load_from_disk();
+        nxm::set_repaint_handler({
+            let ctx = cc.egui_ctx.clone();
+            move || ctx.request_repaint()
+        });
+        if nxm::has_pending_links() {
+            app.current = Page::Download;
+        }
         app
     }
 
@@ -348,6 +357,7 @@ impl LmmApp {
             next_smapi_scan: None,
             browse: BrowseState::default(),
             nexus_key: NexusKeySettings::default(),
+            downloads: DownloadManager::default(),
         };
         app.refresh_smapi();
         app
@@ -1473,6 +1483,11 @@ impl LmmApp {
         let ctx = ui.ctx().clone();
         self.poll_installer(&ctx);
         self.poll_smapi_change(&ctx);
+        let saved_key = self.nexus_key.saved_key().map(str::to_owned);
+        if self.downloads.pump(&ctx, saved_key.as_deref()) {
+            self.current = Page::Download;
+            ctx.request_repaint();
+        }
 
         let editing_path = ui.memory(|memory| memory.has_focus(Id::unique(PATH_INPUT_ID)));
         if !editing_path {
@@ -1511,9 +1526,16 @@ impl LmmApp {
                         }
                     }
                     Page::Settings => self.settings(ui, rect),
+                    Page::Download => {
+                        let key = self.nexus_key.saved_key().map(str::to_owned);
+                        if self.downloads.show(ui, rect, key.as_deref()) {
+                            self.current = Page::Settings;
+                            ui.ctx().request_repaint();
+                        }
+                    }
                     _ => {}
                 }
-                // 下载、备份、关于目前保持空白，仅保留背景。
+                // 备份、关于目前保持空白，仅保留背景。
             });
     }
 }
@@ -2075,6 +2097,31 @@ mod tests {
         assert!(texts.iter().any(|text| text == "尚未配置 Nexus API Key"));
         assert!(texts.iter().any(|text| text == "前往设置"));
         assert!(!texts.iter().any(|text| text == "保存并加载"));
+    }
+
+    #[test]
+    fn download_page_shows_nexus_one_click_download_setup() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut app = LmmApp {
+            current: Page::Download,
+            ..LmmApp::default()
+        };
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 0.0);
+        for expected in [
+            "下载",
+            "Nexus 一键下载",
+            "Mod manager download",
+            "当前 nxm:// 处理程序",
+            "还没有下载任务",
+        ] {
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text == expected || text.contains(expected)),
+                "missing text {expected:?} in {texts:#?}"
+            );
+        }
     }
 
     #[test]

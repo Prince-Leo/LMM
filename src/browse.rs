@@ -24,9 +24,10 @@ use crate::{
 const API_BASE: &str = "https://api.nexusmods.com/v1";
 const GRAPHQL_URL: &str = "https://api.nexusmods.com/v2/graphql";
 const STARDEW_DOMAIN: &str = "stardewvalley";
+const STARDEW_GAME_ID: u64 = 1303;
 const KEY_FILE_NAME: &str = "nexus_api_key.txt";
 const PAGE_SIZE: usize = 15;
-const SEARCH_CHAR_LIMIT: usize = 80;
+const SEARCH_CHAR_LIMIT: usize = 160;
 const COVER_CACHE_CAPACITY: usize = 48;
 const MAX_ACTIVE_COVERS: usize = 4;
 const MAX_COVER_BYTES: u64 = 6 * 1024 * 1024;
@@ -186,6 +187,7 @@ impl ModCategory {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BrowseRequest {
     query: String,
+    mod_id: Option<u64>,
     category: Option<String>,
     sort: ModSort,
     page: usize,
@@ -195,6 +197,7 @@ impl Default for BrowseRequest {
     fn default() -> Self {
         Self {
             query: String::new(),
+            mod_id: None,
             category: None,
             sort: ModSort::default(),
             page: 1,
@@ -204,7 +207,7 @@ impl Default for BrowseRequest {
 
 impl BrowseRequest {
     fn is_filtered(&self) -> bool {
-        !self.query.is_empty() || self.category.is_some()
+        !self.query.is_empty() || self.mod_id.is_some() || self.category.is_some()
     }
 }
 
@@ -886,9 +889,16 @@ impl BrowseState {
                 self.start_categories_fetch();
             }
             BrowseAction::SubmitSearch => {
-                let query = clean_search(&self.query_input);
-                self.query_input = query.clone();
-                self.request.query = query;
+                let input = clean_search(&self.query_input);
+                self.query_input = input.clone();
+                if let Some(mod_id) = parse_mod_reference(&input) {
+                    self.request.query.clear();
+                    self.request.mod_id = Some(mod_id);
+                    self.request.category = None;
+                } else {
+                    self.request.query = input;
+                    self.request.mod_id = None;
+                }
                 self.request.page = 1;
                 self.error = None;
                 self.start_fetch();
@@ -929,6 +939,7 @@ impl BrowseState {
             BrowseAction::ResetFilters => {
                 self.query_input.clear();
                 self.request.query.clear();
+                self.request.mod_id = None;
                 self.request.category = None;
                 self.request.page = 1;
                 self.error = None;
@@ -1594,6 +1605,25 @@ fn mods_request_body(request: &BrowseRequest) -> Value {
 }
 
 fn mods_filter(request: &BrowseRequest) -> Value {
+    if let Some(mod_id) = request.mod_id {
+        let mut filter = json!({
+            "op": "AND",
+            "gameDomainName": [{"value": STARDEW_DOMAIN, "op": "EQUALS"}],
+            "gameId": [{"value": STARDEW_GAME_ID.to_string(), "op": "EQUALS"}],
+            "modId": [{"value": mod_id.to_string(), "op": "EQUALS"}],
+            "adultContent": [{"value": false, "op": "EQUALS"}]
+        });
+        if let Some(category) = request
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|category| !category.is_empty())
+        {
+            filter["categoryName"] = json!([{"value": category, "op": "EQUALS"}]);
+        }
+        return filter;
+    }
+
     let mut clauses = vec![
         json!({
             "gameDomainName": [{"value": STARDEW_DOMAIN, "op": "EQUALS"}]
@@ -1632,6 +1662,30 @@ fn clean_search(raw: &str) -> String {
         .collect::<String>()
         .trim()
         .to_owned()
+}
+
+fn parse_mod_reference(raw: &str) -> Option<u64> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let numeric = text.strip_prefix('#').map(str::trim).unwrap_or(text);
+    if !numeric.is_empty() && numeric.chars().all(|character| character.is_ascii_digit()) {
+        return numeric.parse::<u64>().ok().filter(|id| *id > 0);
+    }
+    if !text.to_ascii_lowercase().contains("nexusmods.com") {
+        return None;
+    }
+    let path = text.split(['?', '#']).next().unwrap_or(text);
+    let mut parts = path.split('/').filter(|part| !part.is_empty());
+    if !parts.any(|part| part.eq_ignore_ascii_case("mods")) {
+        return None;
+    }
+    let id_part = parts.next()?;
+    if id_part.is_empty() || !id_part.chars().all(|character| character.is_ascii_digit()) {
+        return None;
+    }
+    id_part.parse::<u64>().ok().filter(|id| *id > 0)
 }
 
 fn total_pages(total_count: u64) -> usize {
@@ -1894,7 +1948,7 @@ fn search_field(ui: &mut Ui, text: &mut String, width: f32, submit_enabled: bool
                             .font(theme::regular(14.0))
                             .text_color(theme::TEXT_PRIMARY)
                             .hint_text(
-                                RichText::new("搜索模组名称或描述…")
+                                RichText::new("搜索名称、描述或 N 网尾号…")
                                     .font(theme::regular(14.0))
                                     .color(theme::TEXT_MUTED),
                             )
@@ -1922,65 +1976,110 @@ fn category_combo(
     enabled: bool,
 ) -> Option<Option<String>> {
     let mut chosen = None;
+    let popup_style = ui.style().as_ref().clone();
     let selected_label = selected
         .map(|name| format!("分类：{}", localize_category(name)))
         .unwrap_or_else(|| "分类：全部分类".to_owned());
-    ui.add_enabled_ui(enabled, |ui| {
-        ComboBox::from_id_salt("browse_category_combo")
-            .width(220.0)
-            .height(420.0)
-            .selected_text(
-                RichText::new(selected_label)
-                    .font(theme::regular(13.0))
-                    .color(theme::TEXT_PRIMARY),
-            )
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(selected.is_none(), "全部分类")
-                    .clicked()
-                {
-                    chosen = Some(None);
-                }
-                ui.add_space(3.0);
-                ui.columns(2, |columns| {
-                    for (index, category) in categories.iter().enumerate() {
-                        let column = &mut columns[index % 2];
-                        let response = column.selectable_label(
-                            selected == Some(category.name.as_str()),
-                            category.label(),
-                        );
-                        if response.on_hover_text(category.name.as_str()).clicked() {
-                            chosen = Some(Some(category.name.clone()));
-                        }
+    let _ = ui.scope(|ui| {
+        style_combo_button(ui);
+        ui.add_enabled_ui(enabled, |ui| {
+            ComboBox::from_id_salt("browse_category_combo")
+                .width(220.0)
+                .height(420.0)
+                .popup_style(popup_style.into())
+                .selected_text(
+                    RichText::new(selected_label)
+                        .font(theme::regular(13.0))
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(selected.is_none(), "全部分类")
+                        .clicked()
+                    {
+                        chosen = Some(None);
                     }
+                    ui.add_space(3.0);
+                    ui.columns(2, |columns| {
+                        for (index, category) in categories.iter().enumerate() {
+                            let column = &mut columns[index % 2];
+                            let response = column.selectable_label(
+                                selected == Some(category.name.as_str()),
+                                category.label(),
+                            );
+                            if response.on_hover_text(category.name.as_str()).clicked() {
+                                chosen = Some(Some(category.name.clone()));
+                            }
+                        }
+                    });
                 });
-            });
+        });
     });
     chosen
 }
 
 fn sort_combo(ui: &mut Ui, selected: ModSort, enabled: bool) -> Option<ModSort> {
     let mut chosen = None;
-    ui.add_enabled_ui(enabled, |ui| {
-        ComboBox::from_id_salt("browse_sort_combo")
-            .width(136.0)
-            .selected_text(
-                RichText::new(format!("排序：{}", selected.label()))
-                    .font(theme::regular(13.0))
-                    .color(theme::TEXT_PRIMARY),
-            )
-            .show_ui(ui, |ui| {
-                for sort in ModSort::ALL {
-                    if ui
-                        .selectable_label(selected == sort, sort.label())
-                        .clicked()
-                    {
-                        chosen = Some(sort);
+    let popup_style = ui.style().as_ref().clone();
+    let _ = ui.scope(|ui| {
+        style_combo_button(ui);
+        ui.add_enabled_ui(enabled, |ui| {
+            ComboBox::from_id_salt("browse_sort_combo")
+                .width(136.0)
+                .popup_style(popup_style.into())
+                .selected_text(
+                    RichText::new(format!("排序：{}", selected.label()))
+                        .font(theme::regular(13.0))
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .show_ui(ui, |ui| {
+                    for sort in ModSort::ALL {
+                        if ui
+                            .selectable_label(selected == sort, sort.label())
+                            .clicked()
+                        {
+                            chosen = Some(sort);
+                        }
                     }
-                }
-            });
+                });
+        });
     });
     chosen
+}
+
+fn style_combo_button(ui: &mut Ui) {
+    let widgets = &mut ui.style_mut().visuals.widgets;
+    let radius = CornerRadius::same(10);
+    widgets.noninteractive.bg_fill = theme::FIELD_BG;
+    widgets.noninteractive.weak_bg_fill = theme::FIELD_BG;
+    widgets.noninteractive.bg_stroke = Stroke::new(1.0, theme::FIELD_BORDER);
+    widgets.noninteractive.fg_stroke = Stroke::new(1.5, theme::TEXT_MUTED);
+    widgets.noninteractive.corner_radius = radius;
+    widgets.noninteractive.expansion = 0.0;
+    widgets.inactive.bg_fill = theme::FIELD_BG;
+    widgets.inactive.weak_bg_fill = theme::FIELD_BG;
+    widgets.inactive.bg_stroke = Stroke::new(1.0, theme::FIELD_BORDER);
+    widgets.inactive.fg_stroke = Stroke::new(1.5, theme::TEXT_SECONDARY);
+    widgets.inactive.corner_radius = radius;
+    widgets.inactive.expansion = 0.0;
+    widgets.hovered.bg_fill = Color32::from_rgb(240, 242, 250);
+    widgets.hovered.weak_bg_fill = Color32::from_rgb(240, 242, 250);
+    widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(198, 205, 224));
+    widgets.hovered.fg_stroke = Stroke::new(1.5, theme::TEXT_PRIMARY);
+    widgets.hovered.corner_radius = radius;
+    widgets.hovered.expansion = 0.0;
+    widgets.active.bg_fill = Color32::from_rgb(232, 235, 247);
+    widgets.active.weak_bg_fill = Color32::from_rgb(232, 235, 247);
+    widgets.active.bg_stroke = Stroke::new(1.0, Color32::from_rgb(198, 205, 224));
+    widgets.active.fg_stroke = Stroke::new(1.5, theme::TEXT_PRIMARY);
+    widgets.active.corner_radius = radius;
+    widgets.active.expansion = 0.0;
+    widgets.open.bg_fill = theme::CARD_BG;
+    widgets.open.weak_bg_fill = theme::CARD_BG;
+    widgets.open.bg_stroke = Stroke::new(1.5, theme::ACCENT);
+    widgets.open.fg_stroke = Stroke::new(1.5, theme::ACCENT);
+    widgets.open.corner_radius = radius;
+    widgets.open.expansion = 0.0;
 }
 
 fn clamped_text(ui: &mut Ui, text: &str, font: FontId, color: Color32, max_rows: usize) {
@@ -2653,6 +2752,7 @@ mod tests {
     fn mods_request_pages_search_categories_and_sorting() {
         let request = BrowseRequest {
             query: "automate".to_owned(),
+            mod_id: None,
             category: Some("Gameplay Mechanics".to_owned()),
             sort: ModSort::Endorsements,
             page: 3,
@@ -2704,12 +2804,52 @@ mod tests {
                 .map(Vec::len),
             Some(2)
         );
+
+        let id_request = BrowseRequest {
+            mod_id: Some(3753),
+            ..BrowseRequest::default()
+        };
+        let body = mods_request_body(&id_request);
+        let filter = &body["variables"]["filter"];
+        assert_eq!(filter["op"], "AND");
+        assert_eq!(filter["gameDomainName"][0]["value"], "stardewvalley");
+        assert_eq!(filter["gameId"][0]["value"], "1303");
+        assert_eq!(filter["modId"][0]["value"], "3753");
+        assert_eq!(filter["adultContent"][0]["value"], false);
+        assert!(filter.get("filter").is_none());
+        assert!(filter.get("nameStemmed").is_none());
     }
 
     #[test]
     fn search_and_page_counts_are_normalized() {
         assert_eq!(clean_search("  automate   farm  "), "automate farm");
-        assert_eq!(clean_search(&"x".repeat(200)).chars().count(), 80);
+        assert_eq!(clean_search(&"x".repeat(200)).chars().count(), 160);
+        assert_eq!(parse_mod_reference("3753"), Some(3753));
+        assert_eq!(parse_mod_reference(" #3753 "), Some(3753));
+        assert_eq!(parse_mod_reference("0"), None);
+        assert_eq!(parse_mod_reference("automate 3753"), None);
+        assert_eq!(
+            parse_mod_reference("https://example.com/stardewvalley/mods/3753"),
+            None
+        );
+        assert_eq!(
+            parse_mod_reference("https://www.nexusmods.com/stardewvalley/mods/not-a-number"),
+            None
+        );
+        assert_eq!(
+            parse_mod_reference("https://www.nexusmods.com/stardewvalley/mods/3753"),
+            Some(3753)
+        );
+        assert_eq!(
+            parse_mod_reference(
+                "https://www.nexusmods.com/stardewvalley/mods/3753?tab=files&file_id=123456"
+            ),
+            Some(3753)
+        );
+        assert_eq!(
+            parse_mod_reference("nexusmods.com/stardewvalley/mods/1063/"),
+            Some(1063)
+        );
         assert_eq!(total_pages(0), 1);
         assert_eq!(total_pages(15), 1);
         assert_eq!(total_pages(16), 2);
@@ -2825,6 +2965,7 @@ mod tests {
         let (texts, open_settings) = run_browse_frame(&ctx, &mut state, Some("test-key"));
         for expected in [
             "搜索",
+            "搜索名称、描述或 N 网尾号…",
             "分类：全部分类",
             "排序：下载最多",
             "刷新",
@@ -2909,9 +3050,17 @@ mod tests {
         state.handle_action(BrowseAction::NextPage);
         assert_eq!(state.request.page, 4);
 
+        state.query_input = "  #3753  ".to_owned();
+        state.handle_action(BrowseAction::SubmitSearch);
+        assert_eq!(state.request.mod_id, Some(3753));
+        assert_eq!(state.request.query, "");
+        assert_eq!(state.request.category, None);
+        assert_eq!(state.request.page, 1);
+
         state.handle_action(BrowseAction::ResetFilters);
         assert_eq!(state.query_input, "");
         assert_eq!(state.request.query, "");
+        assert_eq!(state.request.mod_id, None);
         assert_eq!(state.request.category, None);
         assert_eq!(state.request.sort, ModSort::Name);
         assert_eq!(state.request.page, 1);

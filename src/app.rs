@@ -16,6 +16,7 @@ use crate::{
     config,
     downloads::DownloadManager,
     installer::{self, InstallerEvent, InstallerOutcome, InstallerProgress},
+    mods::ModManager,
     nxm, stardew, theme,
 };
 
@@ -298,6 +299,7 @@ pub struct LmmApp {
     browse: BrowseState,
     nexus_key: NexusKeySettings,
     downloads: DownloadManager,
+    mods: ModManager,
 }
 
 impl Default for LmmApp {
@@ -358,6 +360,7 @@ impl LmmApp {
             browse: BrowseState::default(),
             nexus_key: NexusKeySettings::default(),
             downloads: DownloadManager::default(),
+            mods: ModManager::default(),
         };
         app.refresh_smapi();
         app
@@ -862,8 +865,8 @@ impl LmmApp {
         );
     }
 
-    /// 管理页：在游戏目录或 SMAPI 尚未配置时提示前往设置页。
-    fn manage(&self, ui: &mut Ui, rect: Rect) -> bool {
+    /// 管理页：基础配置齐全后管理模组库与游戏目录部署。
+    fn manage(&mut self, ui: &mut Ui, rect: Rect) -> bool {
         let has_game = self
             .applied_path
             .as_deref()
@@ -871,6 +874,9 @@ impl LmmApp {
             .is_some_and(stardew::looks_like_game_dir);
         let has_smapi = self.smapi.as_ref().is_some_and(|info| info.installed);
         if has_game && has_smapi {
+            if let Some(game_dir) = self.applied_path.as_deref() {
+                self.mods.show(ui, rect, Path::new(game_dir));
+            }
             return false;
         }
 
@@ -2178,9 +2184,12 @@ mod tests {
         install_fake_smapi(&game);
         let mut ready = LmmApp::from_paths(None, Some(game), None);
         ready.current = Page::Manage;
+        ready.mods = ModManager::from_root(temp.0.join("manager-ready"));
         let texts = run_frame(&ctx, &mut ready, Vec::new(), 0.0);
         assert!(!texts.iter().any(|text| text == "请先完成基础配置"));
         assert!(!texts.iter().any(|text| text == "前往设置"));
+        assert!(texts.iter().any(|text| text == "模组库"));
+        assert!(texts.iter().any(|text| text.contains("模组库还是空的")));
     }
 
     #[test]

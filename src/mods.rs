@@ -1,0 +1,2063 @@
+use std::{
+    collections::HashSet,
+    fs::{self, File},
+    io::{self, Read},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use eframe::egui::{
+    Align, Color32, Id, Label, Layout, Rect, RichText, ScrollArea, Sense, Stroke, TextWrapMode, Ui,
+    UiBuilder, pos2, vec2,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    app::{ButtonKind, action_button, pill_badge, settings_card_frame},
+    browse::small_button,
+    config, theme,
+};
+
+const STORE_FILE: &str = "mods.json";
+const LIBRARY_DIR_NAME: &str = "Mods";
+const MANIFEST_FILE: &str = "manifest.json";
+const MAX_ARCHIVE_ENTRIES: usize = 50_000;
+const MAX_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+fn store_version() -> u32 {
+    1
+}
+
+fn initial_next_id() -> u64 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ModComponent {
+    relative_dir: String,
+    name: String,
+    version: String,
+    author: String,
+    unique_id: String,
+    #[serde(default)]
+    link_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ModPackage {
+    id: u64,
+    name: String,
+    version: String,
+    author: String,
+    source_archive: String,
+    components: Vec<ModComponent>,
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    deployed_mods_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ModStore {
+    #[serde(default = "store_version")]
+    version: u32,
+    #[serde(default = "initial_next_id")]
+    next_id: u64,
+    #[serde(default)]
+    packages: Vec<ModPackage>,
+}
+
+impl Default for ModStore {
+    fn default() -> Self {
+        Self {
+            version: store_version(),
+            next_id: initial_next_id(),
+            packages: Vec::new(),
+        }
+    }
+}
+
+impl ModStore {
+    fn normalize(&mut self) -> Result<(), String> {
+        if self.version != store_version() {
+            return Err(format!("不支持的模组库记录版本：{}。", self.version));
+        }
+        let highest = self
+            .packages
+            .iter()
+            .map(|package| package.id)
+            .max()
+            .unwrap_or(0);
+        if self.next_id <= highest {
+            self.next_id = highest.saturating_add(1);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingArchive {
+    path: PathBuf,
+    file_name: String,
+    size: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SmapiManifest {
+    #[serde(rename = "Name", alias = "name", default)]
+    name: String,
+    #[serde(rename = "Author", alias = "author", default)]
+    author: String,
+    #[serde(rename = "Version", alias = "version", default)]
+    version: String,
+    #[serde(
+        rename = "UniqueID",
+        alias = "UniqueId",
+        alias = "uniqueId",
+        alias = "uniqueid",
+        alias = "uniqueID",
+        alias = "unique_id",
+        default
+    )]
+    unique_id: String,
+}
+
+#[derive(Debug)]
+struct DiscoveredComponent {
+    relative_dir: String,
+    manifest: SmapiManifest,
+}
+
+struct ModLibrary {
+    root: PathBuf,
+    library_dir: PathBuf,
+    downloads_dir: PathBuf,
+    store_path: PathBuf,
+    store: ModStore,
+}
+
+impl ModLibrary {
+    fn load(root: &Path) -> Result<Self, String> {
+        let store_path = root.join(STORE_FILE);
+        let mut store: ModStore = match fs::read_to_string(&store_path) {
+            Ok(text) => serde_json::from_str(&text)
+                .map_err(|error| format!("无法解析 {}：{error}", store_path.display()))?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => ModStore::default(),
+            Err(error) => {
+                return Err(format!("无法读取 {}：{error}", store_path.display()));
+            }
+        };
+        store.normalize()?;
+        Ok(Self {
+            root: root.to_path_buf(),
+            library_dir: root.join(LIBRARY_DIR_NAME),
+            downloads_dir: root.join("Downloads"),
+            store_path,
+            store,
+        })
+    }
+
+    fn save_store(&self, store: &ModStore) -> Result<(), String> {
+        fs::create_dir_all(&self.root)
+            .map_err(|error| format!("无法创建 LMManager 目录：{error}"))?;
+        let data = serde_json::to_vec_pretty(store)
+            .map_err(|error| format!("无法生成模组库记录：{error}"))?;
+        let temp_path = self.root.join(format!(".mods.json.tmp-{}", next_nonce()));
+        fs::write(&temp_path, data).map_err(|error| format!("无法写入模组库临时记录：{error}"))?;
+        if let Err(error) = fs::rename(&temp_path, &self.store_path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(format!("无法保存模组库记录：{error}"));
+        }
+        Ok(())
+    }
+
+    fn pending_archives(&self) -> Result<Vec<PendingArchive>, String> {
+        let entries = match fs::read_dir(&self.downloads_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(format!(
+                    "无法读取下载文件夹 {}：{error}",
+                    self.downloads_dir.display()
+                ));
+            }
+        };
+        let mut archives = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(file_name) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            if !Path::new(&file_name)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
+            {
+                continue;
+            }
+            if self
+                .store
+                .packages
+                .iter()
+                .any(|package| package.source_archive.eq_ignore_ascii_case(&file_name))
+            {
+                continue;
+            }
+            let size = entry.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            archives.push(PendingArchive {
+                path,
+                file_name,
+                size,
+            });
+        }
+        archives.sort_by(|left, right| {
+            left.file_name
+                .to_lowercase()
+                .cmp(&right.file_name.to_lowercase())
+        });
+        Ok(archives)
+    }
+
+    fn import_archive(&mut self, archive_path: &Path) -> Result<String, String> {
+        let archive_path = fs::canonicalize(archive_path)
+            .map_err(|error| format!("无法找到下载的模组压缩包：{error}"))?;
+        if !archive_path.is_file() {
+            return Err("下载的模组包不是文件。".to_owned());
+        }
+        let source_archive = archive_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| "无法读取下载的模组包名称。".to_owned())?
+            .to_owned();
+        if self
+            .store
+            .packages
+            .iter()
+            .any(|package| package.source_archive.eq_ignore_ascii_case(&source_archive))
+        {
+            return Err(format!("“{source_archive}”已经导入模组库。"));
+        }
+
+        fs::create_dir_all(&self.library_dir)
+            .map_err(|error| format!("无法创建模组库目录：{error}"))?;
+        let mut id = self.store.next_id.max(1);
+        while self.library_dir.join(id.to_string()).exists() {
+            id = id.saturating_add(1);
+        }
+        let staging = self
+            .library_dir
+            .join(format!(".import-{id}-{}", next_nonce()));
+        let final_dir = self.library_dir.join(id.to_string());
+
+        let imported = (|| -> Result<ModPackage, String> {
+            fs::create_dir_all(&staging)
+                .map_err(|error| format!("无法创建导入临时目录：{error}"))?;
+            extract_mod_archive(&archive_path, &staging)?;
+            let discovered = discover_components(&staging)?;
+            if discovered.is_empty() {
+                return Err("压缩包中没有找到 manifest.json，可能不是 SMAPI 模组包。".to_owned());
+            }
+            let mut archive_ids = HashSet::new();
+            for component in &discovered {
+                let normalized = component.manifest.unique_id.to_ascii_lowercase();
+                if !archive_ids.insert(normalized) {
+                    return Err(format!(
+                        "压缩包中重复出现 UniqueID“{}”。",
+                        component.manifest.unique_id
+                    ));
+                }
+                if self.store.packages.iter().any(|package| {
+                    package.components.iter().any(|existing| {
+                        existing
+                            .unique_id
+                            .eq_ignore_ascii_case(&component.manifest.unique_id)
+                    })
+                }) {
+                    return Err(format!(
+                        "模组库中已经存在 UniqueID“{}”。",
+                        component.manifest.unique_id
+                    ));
+                }
+            }
+            let components: Vec<ModComponent> = discovered
+                .into_iter()
+                .map(|component| ModComponent {
+                    relative_dir: component.relative_dir,
+                    name: component.manifest.name,
+                    version: component.manifest.version,
+                    author: component.manifest.author,
+                    unique_id: component.manifest.unique_id,
+                    link_name: None,
+                })
+                .collect();
+            let first = &components[0];
+            let package = ModPackage {
+                id,
+                name: first.name.clone(),
+                version: first.version.clone(),
+                author: first.author.clone(),
+                source_archive: source_archive.clone(),
+                components,
+                enabled: false,
+                deployed_mods_dir: None,
+            };
+            if final_dir.exists() {
+                return Err(format!(
+                    "模组库目录 {} 已存在，已取消导入。",
+                    final_dir.display()
+                ));
+            }
+            fs::rename(&staging, &final_dir)
+                .map_err(|error| format!("无法把导入结果移入模组库：{error}"))?;
+            Ok(package)
+        })();
+
+        let package = match imported {
+            Ok(package) => package,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(error);
+            }
+        };
+        let mut new_store = self.store.clone();
+        new_store.packages.push(package.clone());
+        new_store.next_id = id.saturating_add(1);
+        if let Err(error) = self.save_store(&new_store) {
+            let _ = fs::remove_dir_all(&final_dir);
+            return Err(error);
+        }
+        self.store = new_store;
+        Ok(package.name)
+    }
+
+    fn enable_package(&mut self, id: u64, game_dir: &Path) -> Result<(), String> {
+        if !game_dir.is_dir() {
+            return Err("星露谷游戏目录不存在，无法启用模组。".to_owned());
+        }
+        let index = self
+            .store
+            .packages
+            .iter()
+            .position(|package| package.id == id)
+            .ok_or_else(|| "没有找到这个模组包。".to_owned())?;
+        if self.store.packages[index].enabled {
+            return Err("这个模组包已经启用。".to_owned());
+        }
+        let mods_dir = game_dir.join("Mods");
+        fs::create_dir_all(&mods_dir)
+            .map_err(|error| format!("无法创建游戏 Mods 目录：{error}"))?;
+
+        let mut package = self.store.packages[index].clone();
+        let package_id = package.id;
+        let package_name = package.name.clone();
+        let mut used_names = HashSet::new();
+        for component in &mut package.components {
+            let link_name = match &component.link_name {
+                Some(name) => {
+                    validate_link_name(name)?;
+                    name.clone()
+                }
+                None => {
+                    let base = default_link_name(package_id, &package_name, component);
+                    unique_link_name(&base, &used_names)
+                }
+            };
+            if !used_names.insert(link_name.to_ascii_lowercase()) {
+                return Err(format!("多个模组组件使用了相同的部署目录名“{link_name}”。"));
+            }
+            component.link_name = Some(link_name);
+        }
+
+        let mut to_create = Vec::new();
+        for component in &package.components {
+            let link_name = component
+                .link_name
+                .as_deref()
+                .ok_or_else(|| "模组组件缺少部署记录。".to_owned())?;
+            let source = component_directory(&self.library_dir, &package, component);
+            if !source.is_dir() {
+                return Err(format!(
+                    "模组库中缺少“{}”的目录：{}",
+                    component.name,
+                    source.display()
+                ));
+            }
+            let target = mods_dir.join(link_name);
+            match fs::symlink_metadata(&target) {
+                Ok(_) => {
+                    if is_directory_link(&target) && paths_same(&target, &source) {
+                        continue;
+                    }
+                    return Err(format!(
+                        "游戏 Mods 中已存在“{link_name}”。为避免覆盖现有内容，已取消启用；请先导入或重命名该文件夹。"
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    to_create.push((source, target));
+                }
+                Err(error) => {
+                    return Err(format!("无法检查游戏目录中的“{link_name}”：{error}"));
+                }
+            }
+        }
+
+        let mut created: Vec<PathBuf> = Vec::new();
+        for (source, target) in &to_create {
+            if let Err(error) = create_directory_link(source, target) {
+                for link in created.iter().rev() {
+                    let _ = remove_directory_link(link);
+                }
+                return Err(format!(
+                    "无法在游戏 Mods 中创建目录联接“{}”：{error}",
+                    target.file_name().unwrap_or_default().to_string_lossy()
+                ));
+            }
+            created.push(target.clone());
+        }
+
+        package.enabled = true;
+        package.deployed_mods_dir = Some(mods_dir.to_string_lossy().into_owned());
+        let mut new_store = self.store.clone();
+        new_store.packages[index] = package;
+        if let Err(error) = self.save_store(&new_store) {
+            for link in created.iter().rev() {
+                let _ = remove_directory_link(link);
+            }
+            return Err(format!("保存启用状态失败，已撤销本次部署：{error}"));
+        }
+        self.store = new_store;
+        Ok(())
+    }
+
+    fn disable_package(&mut self, id: u64, game_dir: &Path) -> Result<(), String> {
+        let index = self
+            .store
+            .packages
+            .iter()
+            .position(|package| package.id == id)
+            .ok_or_else(|| "没有找到这个模组包。".to_owned())?;
+        if !self.store.packages[index].enabled {
+            return Err("这个模组包还没有启用。".to_owned());
+        }
+        let package = self.store.packages[index].clone();
+        let mods_dir = package
+            .deployed_mods_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| game_dir.join("Mods"));
+        let mut removals = Vec::new();
+        for component in &package.components {
+            let link_name = component
+                .link_name
+                .as_deref()
+                .ok_or_else(|| format!("“{}”缺少部署记录。", component.name))?;
+            let source = component_directory(&self.library_dir, &package, component);
+            let target = mods_dir.join(link_name);
+            match fs::symlink_metadata(&target) {
+                Ok(_) => {
+                    if !is_directory_link(&target) || !paths_same(&target, &source) {
+                        return Err(format!(
+                            "游戏 Mods 中的“{link_name}”不是 LMM 指向这个模组的目录联接，已取消停用。"
+                        ));
+                    }
+                    removals.push((target, source));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!("无法检查游戏目录中的“{link_name}”：{error}"));
+                }
+            }
+        }
+
+        let mut removed: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for (target, source) in &removals {
+            if let Err(error) = remove_directory_link(target) {
+                for link in removed.iter().rev() {
+                    let _ = create_directory_link(&link.1, &link.0);
+                }
+                return Err(format!(
+                    "无法解除“{}”的目录联接：{error}",
+                    target.file_name().unwrap_or_default().to_string_lossy()
+                ));
+            }
+            removed.push((target.clone(), source.clone()));
+        }
+
+        let mut new_package = package;
+        new_package.enabled = false;
+        new_package.deployed_mods_dir = None;
+        let mut new_store = self.store.clone();
+        new_store.packages[index] = new_package;
+        if let Err(error) = self.save_store(&new_store) {
+            let mut rollback_failed = false;
+            for (target, source) in &removals {
+                if create_directory_link(source, target).is_err() {
+                    rollback_failed = true;
+                }
+            }
+            if rollback_failed {
+                return Err(format!("保存停用状态失败，且部分目录联接未能恢复：{error}"));
+            }
+            return Err(format!(
+                "保存停用状态失败，已恢复本次解除的目录联接：{error}"
+            ));
+        }
+        self.store = new_store;
+        Ok(())
+    }
+
+    fn remove_package(&mut self, id: u64) -> Result<(), String> {
+        let index = self
+            .store
+            .packages
+            .iter()
+            .position(|package| package.id == id)
+            .ok_or_else(|| "没有找到这个模组包。".to_owned())?;
+        if self.store.packages[index].enabled {
+            return Err("请先停用这个模组，再从模组库移除。".to_owned());
+        }
+        let package = self.store.packages[index].clone();
+        let library_path = self.library_dir.join(package.id.to_string());
+        let trash_path =
+            self.library_dir
+                .join(format!(".lmm-trash-{}-{}", package.id, next_nonce()));
+        let moved_to_trash = if library_path.exists() {
+            fs::rename(&library_path, &trash_path)
+                .map_err(|error| format!("无法从模组库移除文件：{error}"))?;
+            true
+        } else {
+            false
+        };
+        let mut new_store = self.store.clone();
+        new_store.packages.remove(index);
+        if let Err(error) = self.save_store(&new_store) {
+            if moved_to_trash {
+                let _ = fs::rename(&trash_path, &library_path);
+            }
+            return Err(format!("保存模组库记录失败，已撤销移除：{error}"));
+        }
+        self.store = new_store;
+        if moved_to_trash && let Err(error) = fs::remove_dir_all(&trash_path) {
+            return Err(format!(
+                "已从模组库移除“{}”，但临时目录 {} 未能清理：{error}",
+                package.name,
+                trash_path.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn next_nonce() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    format!("{}-{nanos}", std::process::id())
+}
+
+fn extract_mod_archive(archive_path: &Path, destination: &Path) -> Result<(), String> {
+    let file =
+        File::open(archive_path).map_err(|error| format!("无法读取下载的模组包：{error}"))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|error| format!("模组包不是有效的 zip 文件：{error}"))?;
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(format!(
+            "模组包包含过多文件（{} 个），已取消导入。",
+            archive.len()
+        ));
+    }
+    let mut extracted_bytes = 0u64;
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|error| format!("读取模组包内容失败：{error}"))?;
+        let Some(relative_path) = entry.enclosed_name() else {
+            return Err("模组包中包含不安全的路径，已取消导入。".to_owned());
+        };
+        if entry
+            .unix_mode()
+            .is_some_and(|mode| mode & 0o170000 == 0o120000)
+        {
+            return Err("模组包中包含符号链接，已拒绝导入。".to_owned());
+        }
+        let output_path = destination.join(relative_path);
+        if entry.is_dir() {
+            fs::create_dir_all(&output_path)
+                .map_err(|error| format!("无法创建解压子目录：{error}"))?;
+            continue;
+        }
+        if entry.size() > MAX_EXTRACTED_BYTES.saturating_sub(extracted_bytes) {
+            return Err("模组包解压后超过 4 GiB 上限，已取消导入。".to_owned());
+        }
+        if let Some(parent) = output_path.parent() {
+            fs::create_dir_all(parent).map_err(|error| format!("无法创建解压子目录：{error}"))?;
+        }
+        let mut output =
+            File::create(&output_path).map_err(|error| format!("无法写入解压文件：{error}"))?;
+        let remaining = MAX_EXTRACTED_BYTES.saturating_sub(extracted_bytes);
+        let mut limited = (&mut entry).take(remaining.saturating_add(1));
+        let written = io::copy(&mut limited, &mut output)
+            .map_err(|error| format!("解压模组包失败：{error}"))?;
+        if written > remaining {
+            return Err("模组包解压后超过 4 GiB 上限，已取消导入。".to_owned());
+        }
+        extracted_bytes = extracted_bytes.saturating_add(written);
+    }
+    Ok(())
+}
+
+fn discover_components(root: &Path) -> Result<Vec<DiscoveredComponent>, String> {
+    let mut components = Vec::new();
+    discover_components_in(root, root, &mut components)?;
+    Ok(components)
+}
+
+fn discover_components_in(
+    root: &Path,
+    directory: &Path,
+    components: &mut Vec<DiscoveredComponent>,
+) -> Result<(), String> {
+    if let Some(manifest_path) = find_manifest_file(directory)? {
+        let text = fs::read_to_string(&manifest_path)
+            .map_err(|error| format!("无法读取 {}：{error}", manifest_path.display()))?;
+        let manifest: SmapiManifest = serde_json::from_str(&strip_jsonc(&text))
+            .map_err(|error| format!("无法解析 {}：{error}", manifest_path.display()))?;
+        if manifest.name.trim().is_empty() {
+            return Err(format!("{} 缺少模组名称。", manifest_path.display()));
+        }
+        if manifest.unique_id.trim().is_empty() {
+            return Err(format!("{} 缺少 UniqueID。", manifest_path.display()));
+        }
+        let relative = directory
+            .strip_prefix(root)
+            .map_err(|_| "无法计算模组在压缩包中的相对路径。".to_owned())?
+            .to_string_lossy()
+            .replace('\\', "/");
+        components.push(DiscoveredComponent {
+            relative_dir: relative,
+            manifest: SmapiManifest {
+                name: manifest.name.trim().to_owned(),
+                author: manifest.author.trim().to_owned(),
+                version: manifest.version.trim().to_owned(),
+                unique_id: manifest.unique_id.trim().to_owned(),
+            },
+        });
+        return Ok(());
+    }
+    let mut directories = Vec::new();
+    let entries = fs::read_dir(directory)
+        .map_err(|error| format!("无法读取解压目录 {}：{error}", directory.display()))?;
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+            directories.push(entry.path());
+        }
+    }
+    directories.sort_by(|left, right| {
+        left.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase()
+            .cmp(
+                &right
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_lowercase(),
+            )
+    });
+    for child in directories {
+        discover_components_in(root, &child, components)?;
+    }
+    Ok(())
+}
+
+fn find_manifest_file(directory: &Path) -> Result<Option<PathBuf>, String> {
+    let entries = fs::read_dir(directory)
+        .map_err(|error| format!("无法读取 {}：{error}", directory.display()))?;
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|file_type| file_type.is_file())
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(MANIFEST_FILE)
+        {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
+}
+
+/// SMAPI 允许在 manifest.json 中使用注释，而 serde_json 只接受严格 JSON。
+fn strip_jsonc(text: &str) -> String {
+    let without_comments = strip_json_comments(text);
+    remove_trailing_commas(&without_comments)
+}
+
+fn strip_json_comments(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut chars = text.trim_start_matches('\u{feff}').chars().peekable();
+    let mut in_string = false;
+    while let Some(character) = chars.next() {
+        if in_string {
+            output.push(character);
+            match character {
+                '\\' => {
+                    if let Some(escaped) = chars.next() {
+                        output.push(escaped);
+                    }
+                }
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        if character == '"' {
+            in_string = true;
+            output.push(character);
+            continue;
+        }
+        if character == '/' {
+            match chars.peek() {
+                Some('/') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if next == '\n' {
+                            output.push('\n');
+                            break;
+                        }
+                    }
+                }
+                Some('*') => {
+                    chars.next();
+                    let mut previous = '\0';
+                    for next in chars.by_ref() {
+                        if previous == '*' && next == '/' {
+                            break;
+                        }
+                        previous = next;
+                    }
+                }
+                _ => output.push(character),
+            }
+        } else {
+            output.push(character);
+        }
+    }
+    output
+}
+
+fn remove_trailing_commas(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut output = String::with_capacity(text.len());
+    let mut in_string = false;
+    let mut index = 0;
+    while index < chars.len() {
+        let character = chars[index];
+        if in_string {
+            output.push(character);
+            if character == '\\' && index + 1 < chars.len() {
+                index += 1;
+                output.push(chars[index]);
+            } else if character == '"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if character == '"' {
+            in_string = true;
+            output.push(character);
+            index += 1;
+            continue;
+        }
+        if character == ',' {
+            let mut lookahead = index + 1;
+            while lookahead < chars.len() && chars[lookahead].is_whitespace() {
+                lookahead += 1;
+            }
+            if lookahead < chars.len() && matches!(chars[lookahead], '}' | ']') {
+                index += 1;
+                continue;
+            }
+        }
+        output.push(character);
+        index += 1;
+    }
+    output
+}
+
+fn component_directory(
+    library_dir: &Path,
+    package: &ModPackage,
+    component: &ModComponent,
+) -> PathBuf {
+    let package_dir = library_dir.join(package.id.to_string());
+    if component.relative_dir.is_empty() {
+        package_dir
+    } else {
+        package_dir.join(&component.relative_dir)
+    }
+}
+
+fn default_link_name(package_id: u64, package_name: &str, component: &ModComponent) -> String {
+    let base = if component.relative_dir.is_empty() {
+        package_name.to_owned()
+    } else {
+        component
+            .relative_dir
+            .rsplit('/')
+            .next()
+            .unwrap_or(&component.name)
+            .to_owned()
+    };
+    sanitize_link_name(&base).unwrap_or_else(|| format!("mod-{package_id}-{}", component.unique_id))
+}
+
+fn sanitize_link_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|character| {
+            !character.is_control()
+                && !matches!(
+                    character,
+                    '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+                )
+        })
+        .take(100)
+        .collect();
+    let cleaned = cleaned.trim().trim_end_matches(['.', ' ']).to_owned();
+    (!cleaned.is_empty() && cleaned != "." && cleaned != "..").then_some(cleaned)
+}
+
+fn validate_link_name(name: &str) -> Result<(), String> {
+    if sanitize_link_name(name).as_deref() != Some(name) {
+        return Err(format!("模组库记录中的部署目录名“{name}”无效。"));
+    }
+    Ok(())
+}
+
+fn unique_link_name(base: &str, used: &HashSet<String>) -> String {
+    let base = sanitize_link_name(base).unwrap_or_else(|| "mod".to_owned());
+    for index in 1..=9999 {
+        let candidate = if index == 1 {
+            base.clone()
+        } else {
+            format!("{base} ({index})")
+        };
+        if !used.contains(&candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    let fallback = format!("{base}-{}", next_nonce());
+    fallback
+}
+
+fn paths_same(left: &Path, right: &Path) -> bool {
+    let left = fs::canonicalize(left).unwrap_or_else(|_| left.to_path_buf());
+    let right = fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf());
+    let left = left.to_string_lossy();
+    let right = right.to_string_lossy();
+    if cfg!(windows) {
+        left.eq_ignore_ascii_case(&right)
+    } else {
+        left == right
+    }
+}
+
+#[cfg(windows)]
+fn is_directory_link(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    fs::symlink_metadata(path).is_ok_and(|metadata| {
+        metadata.file_type().is_symlink()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    })
+}
+
+#[cfg(not(windows))]
+fn is_directory_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+}
+
+#[cfg(windows)]
+fn create_directory_link(target: &Path, link: &Path) -> Result<(), String> {
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt, ptr::null_mut};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        },
+        System::{
+            IO::DeviceIoControl, Ioctl::FSCTL_SET_REPARSE_POINT,
+            SystemServices::IO_REPARSE_TAG_MOUNT_POINT,
+        },
+    };
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    let target =
+        fs::canonicalize(target).map_err(|error| format!("无法定位模组库目录：{error}"))?;
+    let plain_target = target.to_string_lossy();
+    let plain_target = plain_target.strip_prefix(r"\\?\").unwrap_or(&plain_target);
+    let substitute = if let Some(rest) = target.to_string_lossy().strip_prefix(r"\\?\UNC\") {
+        format!(r"\??\UNC\{rest}")
+    } else {
+        format!(r"\??\{plain_target}")
+    };
+    let substitute_wide: Vec<u16> = substitute.encode_utf16().collect();
+    let print_wide: Vec<u16> = plain_target.encode_utf16().collect();
+    let substitute_bytes = substitute_wide
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| "目录联接路径过长。".to_owned())?;
+    let print_bytes = print_wide
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| "目录联接路径过长。".to_owned())?;
+    let path_buffer_bytes = (substitute_wide.len() + 1 + print_wide.len() + 1) * 2;
+    let data_length = 8 + path_buffer_bytes;
+    let total_length = 8 + data_length;
+    if substitute_bytes > u16::MAX as usize || data_length > u16::MAX as usize {
+        return Err("目录联接路径过长。".to_owned());
+    }
+    let mut buffer = vec![0u8; total_length];
+    buffer[0..4].copy_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    buffer[4..6].copy_from_slice(&(data_length as u16).to_le_bytes());
+    buffer[8..10].copy_from_slice(&0u16.to_le_bytes());
+    buffer[10..12].copy_from_slice(&(substitute_bytes as u16).to_le_bytes());
+    buffer[12..14].copy_from_slice(&((substitute_bytes + 2) as u16).to_le_bytes());
+    buffer[14..16].copy_from_slice(&(print_bytes as u16).to_le_bytes());
+    let mut offset = 16;
+    for unit in substitute_wide
+        .iter()
+        .chain(std::iter::once(&0u16))
+        .chain(print_wide.iter())
+        .chain(std::iter::once(&0u16))
+    {
+        buffer[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
+        offset += 2;
+    }
+
+    fs::create_dir(link).map_err(|error| format!("无法创建空的联接目录：{error}"))?;
+    let link_wide = wide(link);
+    // SAFETY: the path is NUL-terminated and the handle is checked before use.
+    let handle: HANDLE = unsafe {
+        CreateFileW(
+            link_wide.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let error = io::Error::last_os_error();
+        let _ = fs::remove_dir(link);
+        return Err(format!("无法打开新建的目录联接：{error}"));
+    }
+    let mut returned = 0u32;
+    // SAFETY: `buffer` is valid for its full length while DeviceIoControl copies it.
+    let result = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_REPARSE_POINT,
+            buffer.as_ptr().cast::<c_void>(),
+            buffer.len() as u32,
+            null_mut(),
+            0,
+            &mut returned,
+            null_mut(),
+        )
+    };
+    // SAFETY: the handle was created above and is no longer needed.
+    unsafe { CloseHandle(handle) };
+    if result == 0 {
+        let error = io::Error::last_os_error();
+        let _ = fs::remove_dir(link);
+        return Err(format!("写入目录联接失败：{error}"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_directory_link(target: &Path, link: &Path) -> Result<(), String> {
+    std::os::unix::fs::symlink(target, link).map_err(|error| format!("无法创建符号链接：{error}"))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn create_directory_link(_target: &Path, _link: &Path) -> Result<(), String> {
+    Err("当前系统不支持创建目录联接。".to_owned())
+}
+
+#[cfg(windows)]
+fn remove_directory_link(link: &Path) -> Result<(), String> {
+    fs::remove_dir(link).map_err(|error| format!("{error}"))
+}
+
+#[cfg(unix)]
+fn remove_directory_link(link: &Path) -> Result<(), String> {
+    fs::remove_file(link).map_err(|error| format!("{error}"))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn remove_directory_link(_link: &Path) -> Result<(), String> {
+    Err("当前系统不支持移除目录联接。".to_owned())
+}
+
+#[cfg(windows)]
+fn game_process_running() -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        },
+    };
+
+    let targets = ["stardew valley.exe", "stardewmoddingapi.exe"];
+    // SAFETY: passing zero for the process id takes a snapshot of all processes.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `entry` is initialized with the required size.
+    let mut found = unsafe { Process32FirstW(snapshot, &mut entry) != 0 };
+    while found {
+        let end = entry
+            .szExeFile
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_lowercase();
+        if targets.contains(&name.as_str()) {
+            // SAFETY: the snapshot handle is valid and closed exactly once.
+            unsafe { CloseHandle(snapshot) };
+            return true;
+        }
+        // SAFETY: `entry` remains a valid PROCESSENTRY32W with the same layout.
+        found = unsafe { Process32NextW(snapshot, &mut entry) != 0 };
+    }
+    // SAFETY: the snapshot handle is valid and closed exactly once.
+    unsafe { CloseHandle(snapshot) };
+    false
+}
+
+#[cfg(not(windows))]
+fn game_process_running() -> bool {
+    false
+}
+
+#[derive(Default)]
+pub struct ModManager {
+    root: Option<PathBuf>,
+    loaded: bool,
+    library: Option<ModLibrary>,
+    load_error: Option<String>,
+    candidate_error: Option<String>,
+    candidates: Vec<PendingArchive>,
+    notice: Option<(String, Color32)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModAction {
+    None,
+    Import(PathBuf),
+    ImportAll,
+    Enable(u64),
+    Disable(u64),
+    Remove(u64),
+}
+
+impl ModManager {
+    #[cfg(test)]
+    pub fn from_root(root: PathBuf) -> Self {
+        Self {
+            root: Some(root),
+            ..Self::default()
+        }
+    }
+
+    fn ensure_loaded(&mut self) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        let root = match &self.root {
+            Some(root) => root.clone(),
+            None => match config::ensure_manager_dir() {
+                Ok(root) => root,
+                Err(error) => {
+                    self.load_error = Some(error);
+                    return;
+                }
+            },
+        };
+        match ModLibrary::load(&root) {
+            Ok(library) => self.library = Some(library),
+            Err(error) => self.load_error = Some(error),
+        }
+    }
+
+    fn refresh_candidates(&mut self) {
+        let Some(library) = &self.library else {
+            return;
+        };
+        match library.pending_archives() {
+            Ok(candidates) => {
+                self.candidates = candidates;
+                self.candidate_error = None;
+            }
+            Err(error) => {
+                self.candidates.clear();
+                self.candidate_error = Some(error);
+            }
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, rect: Rect, game_dir: &Path) {
+        self.ensure_loaded();
+        self.refresh_candidates();
+
+        let compact = rect.height() < 660.0 || rect.width() < 720.0;
+        let side_padding = if rect.width() < 620.0 { 24.0 } else { 40.0 };
+        let top_padding = if compact { 24.0 } else { 40.0 };
+        let width = (rect.width() - side_padding * 2.0)
+            .clamp(360.0, 900.0)
+            .min(rect.width() - 24.0);
+        let container = Rect::from_min_size(
+            pos2(rect.center().x - width / 2.0, rect.top() + top_padding),
+            vec2(width, rect.height() - top_padding - 18.0),
+        );
+        let game_mods = game_dir.join("Mods");
+        let mut action = ModAction::None;
+
+        let _ = ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(container)
+                .layout(Layout::top_down(Align::LEFT)),
+            |ui| {
+                paint_mods_background(ui, rect);
+                ui.set_width(width);
+                let _ = ScrollArea::vertical()
+                    .id_salt("mods_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(
+                            RichText::new("管理")
+                                .font(theme::bold(30.0))
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("模组库保存完整文件和配置，游戏 Mods 只使用目录联接。")
+                                .font(theme::regular(14.0))
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.add_space(if compact { 14.0 } else { 20.0 });
+
+                        if let Some((notice, color)) = &self.notice {
+                            status_line(ui, notice, *color);
+                            ui.add_space(10.0);
+                        }
+                        if let Some(error) = &self.load_error {
+                            error_card(ui, error, compact);
+                            return;
+                        }
+                        let Some(library) = self.library.as_ref() else {
+                            return;
+                        };
+                        library_overview(ui, library, &game_mods, compact);
+                        if let Some(error) = &self.candidate_error {
+                            ui.add_space(8.0);
+                            status_line(ui, error, theme::DANGER);
+                        }
+                        ui.add_space(16.0);
+                        library_section(ui, library, compact, &mut action);
+                        ui.add_space(18.0);
+                        candidates_section(ui, &self.candidates, compact, &mut action);
+                        ui.add_space(6.0);
+                    });
+            },
+        );
+
+        if action != ModAction::None {
+            self.handle_action(action, game_dir);
+        }
+    }
+
+    fn handle_action(&mut self, action: ModAction, game_dir: &Path) {
+        match action {
+            ModAction::None => {}
+            ModAction::Import(path) => self.import_paths(&[path], false),
+            ModAction::ImportAll => {
+                let paths: Vec<PathBuf> = self
+                    .candidates
+                    .iter()
+                    .map(|candidate| candidate.path.clone())
+                    .collect();
+                self.import_paths(&paths, true);
+            }
+            ModAction::Enable(id) => {
+                if game_process_running() {
+                    self.notice = Some((
+                        "检测到星露谷或 SMAPI 正在运行。请先关闭游戏，再启用或停用模组。"
+                            .to_owned(),
+                        theme::WARNING,
+                    ));
+                } else if let Some(library) = self.library.as_mut() {
+                    match library.enable_package(id, game_dir) {
+                        Ok(()) => {
+                            self.notice = Some((
+                                "已启用模组。游戏 Mods 中只创建目录联接，文件和配置仍保存在模组库。"
+                                    .to_owned(),
+                                theme::SUCCESS,
+                            ));
+                        }
+                        Err(error) => self.notice = Some((error, theme::DANGER)),
+                    }
+                }
+            }
+            ModAction::Disable(id) => {
+                if game_process_running() {
+                    self.notice = Some((
+                        "检测到星露谷或 SMAPI 正在运行。请先关闭游戏，再启用或停用模组。"
+                            .to_owned(),
+                        theme::WARNING,
+                    ));
+                } else if let Some(library) = self.library.as_mut() {
+                    match library.disable_package(id, game_dir) {
+                        Ok(()) => {
+                            self.notice = Some((
+                                "已停用。模组程序和配置仍完整保留在模组库中。".to_owned(),
+                                theme::SUCCESS,
+                            ));
+                        }
+                        Err(error) => self.notice = Some((error, theme::DANGER)),
+                    }
+                }
+            }
+            ModAction::Remove(id) => {
+                if let Some(library) = self.library.as_mut() {
+                    match library.remove_package(id) {
+                        Ok(()) => {
+                            self.notice = Some((
+                                "已从模组库移除，下载文件夹中的原始压缩包仍然保留。".to_owned(),
+                                theme::SUCCESS,
+                            ));
+                        }
+                        Err(error) => self.notice = Some((error, theme::DANGER)),
+                    }
+                }
+            }
+        }
+        self.refresh_candidates();
+    }
+
+    fn import_paths(&mut self, paths: &[PathBuf], all: bool) {
+        let mut imported = 0usize;
+        let mut imported_names = Vec::new();
+        let mut failures = Vec::new();
+        if let Some(library) = self.library.as_mut() {
+            for path in paths {
+                match library.import_archive(path) {
+                    Ok(name) => {
+                        imported += 1;
+                        imported_names.push(name);
+                    }
+                    Err(error) => {
+                        let label = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        failures.push(format!("{label}：{error}"));
+                    }
+                }
+            }
+        }
+        if failures.is_empty() {
+            if imported == 0 {
+                self.notice = Some(("没有可导入的模组压缩包。".to_owned(), theme::WARNING));
+            } else if all {
+                self.notice = Some((
+                    format!("已把 {imported} 个模组包导入模组库。"),
+                    theme::SUCCESS,
+                ));
+            } else {
+                self.notice = Some((
+                    format!("已把“{}”导入模组库。", imported_names.join("、")),
+                    theme::SUCCESS,
+                ));
+            }
+        } else {
+            let summary = if imported > 0 {
+                format!(
+                    "已导入 {imported} 个，{} 个失败：{}",
+                    failures.len(),
+                    failures.join("；")
+                )
+            } else {
+                format!("导入失败：{}", failures.join("；"))
+            };
+            self.notice = Some((summary, theme::DANGER));
+        }
+    }
+}
+
+fn paint_mods_background(ui: &Ui, rect: Rect) {
+    let painter = ui.painter();
+    painter.circle_filled(
+        pos2(rect.right() - 20.0, rect.top() + 8.0),
+        224.0,
+        Color32::from_rgba_unmultiplied(108, 92, 238, 10),
+    );
+    painter.circle_stroke(
+        pos2(rect.left() + 36.0, rect.bottom() - 30.0),
+        160.0,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(108, 92, 238, 20)),
+    );
+    painter.circle_filled(
+        pos2(rect.left() + 178.0, rect.bottom() - 92.0),
+        5.0,
+        Color32::from_rgba_unmultiplied(108, 92, 238, 34),
+    );
+}
+
+fn status_line(ui: &mut Ui, text: &str, color: Color32) {
+    ui.horizontal(|ui| {
+        let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
+        ui.painter()
+            .circle_filled(pos2(dot_rect.left() + 4.0, dot_rect.center().y), 3.0, color);
+        ui.add(
+            Label::new(RichText::new(text).font(theme::regular(13.0)).color(color))
+                .wrap_mode(TextWrapMode::Wrap),
+        );
+    });
+}
+
+fn error_card(ui: &mut Ui, error: &str, compact: bool) {
+    settings_card_frame(compact).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.add(
+            Label::new(
+                RichText::new(format!("无法读取模组库：{error}"))
+                    .font(theme::regular(13.0))
+                    .color(theme::DANGER),
+            )
+            .wrap_mode(TextWrapMode::Wrap),
+        );
+    });
+}
+
+fn library_overview(ui: &mut Ui, library: &ModLibrary, game_mods: &Path, compact: bool) {
+    settings_card_frame(compact).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("模组库")
+                        .font(theme::bold(18.0))
+                        .color(theme::TEXT_PRIMARY),
+                );
+                let enabled = library
+                    .store
+                    .packages
+                    .iter()
+                    .filter(|package| package.enabled)
+                    .count();
+                ui.label(
+                    RichText::new(format!(
+                        "共 {} 个模组包 · 已启用 {} 个",
+                        library.store.packages.len(),
+                        enabled
+                    ))
+                    .font(theme::regular(12.5))
+                    .color(theme::TEXT_SECONDARY),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                pill_badge(
+                    ui,
+                    "配置保留",
+                    theme::SUCCESS,
+                    Color32::from_rgb(232, 247, 241),
+                    Color32::from_rgb(34, 166, 123),
+                );
+            });
+        });
+        ui.add_space(10.0);
+        path_line(ui, "模组库", &library.library_dir);
+        ui.add_space(2.0);
+        path_line(ui, "游戏 Mods", game_mods);
+        ui.add_space(8.0);
+        ui.add(
+            Label::new(
+                RichText::new(
+                    "启用会在游戏 Mods 中创建目录联接；停用只移除 LMM 创建的联接，模组文件和 config.json 都保留在模组库。启用或停用前请先关闭游戏。",
+                )
+                .font(theme::regular(12.5))
+                .color(theme::TEXT_SECONDARY),
+            )
+            .wrap_mode(TextWrapMode::Wrap),
+        );
+    });
+}
+
+fn path_line(ui: &mut Ui, label: &str, path: &Path) {
+    ui.add(
+        Label::new(
+            RichText::new(format!("{label}：{}", path.display()))
+                .font(theme::regular(12.5))
+                .color(theme::TEXT_SECONDARY),
+        )
+        .wrap_mode(TextWrapMode::Wrap),
+    );
+}
+
+fn library_section(ui: &mut Ui, library: &ModLibrary, compact: bool, action: &mut ModAction) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("已导入的模组")
+                .font(theme::bold(18.0))
+                .color(theme::TEXT_PRIMARY),
+        );
+        ui.label(
+            RichText::new(format!("共 {} 个", library.store.packages.len()))
+                .font(theme::regular(12.5))
+                .color(theme::TEXT_SECONDARY),
+        );
+    });
+    ui.add_space(10.0);
+    if library.store.packages.is_empty() {
+        settings_card_frame(compact).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("模组库还是空的")
+                    .font(theme::bold(17.0))
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.add_space(4.0);
+            ui.add(
+                Label::new(
+                    RichText::new(
+                        "在下方导入下载文件夹中的模组压缩包，再点击“启用”部署到游戏。下载页下载的文件会先留在 Downloads，不会自动安装。",
+                    )
+                    .font(theme::regular(13.0))
+                    .color(theme::TEXT_SECONDARY),
+                )
+                .wrap_mode(TextWrapMode::Wrap),
+            );
+        });
+        return;
+    }
+    for package in library.store.packages.iter().rev() {
+        package_card(ui, package, compact, action);
+        ui.add_space(12.0);
+    }
+}
+
+fn package_card(ui: &mut Ui, package: &ModPackage, compact: bool, action: &mut ModAction) {
+    settings_card_frame(compact).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.add(
+                    Label::new(
+                        RichText::new(&package.name)
+                            .font(theme::bold(17.0))
+                            .color(theme::TEXT_PRIMARY),
+                    )
+                    .wrap_mode(TextWrapMode::Wrap),
+                );
+                let mut details = Vec::new();
+                if !package.version.is_empty() {
+                    details.push(format!("v{}", package.version));
+                }
+                if !package.author.is_empty() {
+                    details.push(package.author.clone());
+                }
+                if !details.is_empty() {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(details.join(" · "))
+                            .font(theme::regular(12.5))
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                }
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if package.enabled {
+                    pill_badge(
+                        ui,
+                        "已启用",
+                        theme::SUCCESS,
+                        Color32::from_rgb(232, 247, 241),
+                        Color32::from_rgb(34, 166, 123),
+                    );
+                } else {
+                    pill_badge(
+                        ui,
+                        "未启用",
+                        theme::TEXT_SECONDARY,
+                        Color32::from_rgb(238, 241, 247),
+                        theme::TEXT_MUTED,
+                    );
+                }
+            });
+        });
+        ui.add_space(8.0);
+        ui.add(
+            Label::new(
+                RichText::new(format!(
+                    "来源：{} · 包含 {} 个 SMAPI 模组",
+                    package.source_archive,
+                    package.components.len()
+                ))
+                .font(theme::regular(12.0))
+                .color(theme::TEXT_MUTED),
+            )
+            .wrap_mode(TextWrapMode::Wrap),
+        );
+        if package.components.len() == 1 {
+            ui.add_space(2.0);
+            ui.add(
+                Label::new(
+                    RichText::new(format!("UniqueID：{}", package.components[0].unique_id))
+                        .font(theme::regular(12.0))
+                        .color(theme::TEXT_MUTED),
+                )
+                .wrap_mode(TextWrapMode::Wrap),
+            );
+        } else {
+            let names = package
+                .components
+                .iter()
+                .map(|component| component.name.as_str())
+                .collect::<Vec<_>>()
+                .join("、");
+            ui.add_space(2.0);
+            ui.add(
+                Label::new(
+                    RichText::new(format!("包含：{names}"))
+                        .font(theme::regular(12.0))
+                        .color(theme::TEXT_MUTED),
+                )
+                .wrap_mode(TextWrapMode::Wrap),
+            );
+        }
+        ui.add_space(12.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if package.enabled {
+                if action_button(
+                    ui,
+                    Id::unique(("mods_disable", package.id)),
+                    "停用",
+                    ButtonKind::Secondary,
+                    true,
+                ) {
+                    *action = ModAction::Disable(package.id);
+                }
+                ui.label(
+                    RichText::new("停用只解除联接，配置保留")
+                        .font(theme::regular(12.0))
+                        .color(theme::TEXT_MUTED),
+                );
+            } else {
+                if action_button(
+                    ui,
+                    Id::unique(("mods_enable", package.id)),
+                    "启用",
+                    ButtonKind::Primary,
+                    true,
+                ) {
+                    *action = ModAction::Enable(package.id);
+                }
+                if small_button(
+                    ui,
+                    Id::unique(("mods_remove", package.id)),
+                    "从库中移除",
+                    true,
+                ) {
+                    *action = ModAction::Remove(package.id);
+                }
+            }
+        });
+    });
+}
+
+fn candidates_section(
+    ui: &mut Ui,
+    candidates: &[PendingArchive],
+    compact: bool,
+    action: &mut ModAction,
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("待导入的下载")
+                .font(theme::bold(18.0))
+                .color(theme::TEXT_PRIMARY),
+        );
+        ui.label(
+            RichText::new(format!("共 {} 个", candidates.len()))
+                .font(theme::regular(12.5))
+                .color(theme::TEXT_SECONDARY),
+        );
+        if !candidates.is_empty() {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if small_button(ui, Id::unique("mods_import_all"), "导入全部", true) {
+                    *action = ModAction::ImportAll;
+                }
+            });
+        }
+    });
+    ui.add_space(10.0);
+    settings_card_frame(compact).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if candidates.is_empty() {
+            ui.add(
+                Label::new(
+                    RichText::new("下载文件夹中没有待导入的模组压缩包。")
+                        .font(theme::regular(13.0))
+                        .color(theme::TEXT_SECONDARY),
+                )
+                .wrap_mode(TextWrapMode::Wrap),
+            );
+            return;
+        }
+        ui.add(
+            Label::new(
+                RichText::new(
+                    "导入只会把压缩包解压到模组库，不会修改游戏 Mods。导入后还需要点击“启用”。",
+                )
+                .font(theme::regular(12.5))
+                .color(theme::TEXT_SECONDARY),
+            )
+            .wrap_mode(TextWrapMode::Wrap),
+        );
+        ui.add_space(10.0);
+        for (index, candidate) in candidates.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.add(
+                        Label::new(
+                            RichText::new(&candidate.file_name)
+                                .font(theme::bold(13.5))
+                                .color(theme::TEXT_PRIMARY),
+                        )
+                        .wrap_mode(TextWrapMode::Wrap),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · 解压到 LMManager\\Mods",
+                            format_bytes(candidate.size)
+                        ))
+                        .font(theme::regular(12.0))
+                        .color(theme::TEXT_MUTED),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if small_button(
+                        ui,
+                        Id::unique(("mods_import", candidate.file_name.as_str())),
+                        "导入",
+                        true,
+                    ) {
+                        *action = ModAction::Import(candidate.path.clone());
+                    }
+                });
+            });
+            if index + 1 < candidates.len() {
+                ui.add_space(9.0);
+            }
+        }
+    });
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if value >= GB {
+        format!("{:.1} GB", value / GB)
+    } else if value >= MB {
+        format!("{:.1} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.1} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::Write,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    use eframe::egui::{self, Event, Pos2, RawInput};
+
+    use super::*;
+
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos());
+            let path = std::env::temp_dir().join(format!(
+                "lmm-mod-test-{}-{label}-{nanos}-{}",
+                std::process::id(),
+                NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn manifest(name: &str, unique_id: &str, version: &str) -> String {
+        format!(
+            r#"{{
+                "Name": "{name}",
+                "Author": "Test Author",
+                "Version": "{version}",
+                "UniqueID": "{unique_id}",
+                "EntryDll": "Mod.dll"
+            }}"#
+        )
+    }
+
+    fn write_archive(path: &Path, entries: &[(&str, &str)]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create archive parent");
+        }
+        let file = File::create(path).expect("create test archive");
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, content) in entries {
+            writer
+                .start_file(*name, options)
+                .expect("write archive entry");
+            writer
+                .write_all(content.as_bytes())
+                .expect("write entry data");
+        }
+        writer.finish().expect("finish archive");
+    }
+
+    fn write_demo_archive(path: &Path, folder: &str, name: &str, unique_id: &str) {
+        let manifest = manifest(name, unique_id, "1.0.0");
+        let manifest_path = format!("{folder}/manifest.json");
+        let dll_path = format!("{folder}/Mod.dll");
+        write_archive(
+            path,
+            &[
+                (manifest_path.as_str(), manifest.as_str()),
+                (dll_path.as_str(), "fake dll"),
+            ],
+        );
+    }
+
+    fn demo_library(label: &str) -> (TempDir, PathBuf, PathBuf, ModLibrary) {
+        let temp = TempDir::new(label);
+        let manager = temp.0.join("LMManager");
+        let downloads = manager.join("Downloads");
+        fs::create_dir_all(&downloads).expect("create downloads");
+        let archive = downloads.join("Demo Mod-1.zip");
+        write_demo_archive(&archive, "DemoMod", "Demo Mod", "Example.DemoMod");
+        let library = ModLibrary::load(&manager).expect("load library");
+        (temp, manager, archive, library)
+    }
+
+    fn fake_game(temp: &TempDir) -> PathBuf {
+        let game = temp.0.join("game");
+        fs::create_dir_all(&game).expect("create fake game");
+        game
+    }
+
+    fn run_mods_frame(
+        ctx: &egui::Context,
+        manager: &mut ModManager,
+        game_dir: &Path,
+    ) -> Vec<String> {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120.0, 720.0))),
+            events: Vec::<Event>::new(),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(theme::CONTENT_BG))
+                .show(ui, |ui| {
+                    manager.show(ui, ui.max_rect(), game_dir);
+                });
+        });
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_texts(&clipped.shape, &mut texts);
+        }
+        output.drop_without_applying_deltas();
+        texts
+    }
+
+    fn collect_texts(shape: &egui::Shape, texts: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_texts(shape, texts);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn smapi_manifest_comments_and_trailing_commas_are_supported() {
+        let text = r#"
+            {
+                /* the generated mod manifest may contain comments */
+                "Name": "Demo Mod", // display name
+                "Author": "Test Author",
+                "Version": "1.2.3",
+                "UniqueID": "Example.DemoMod",
+                "UpdateKeys": ["Nexus:1234",],
+                "Description": "Braces { and } inside a string, and commas, stay intact",
+            }
+        "#;
+        let manifest: SmapiManifest =
+            serde_json::from_str(&strip_jsonc(text)).expect("parse relaxed manifest");
+        assert_eq!(manifest.name, "Demo Mod");
+        assert_eq!(manifest.unique_id, "Example.DemoMod");
+        assert_eq!(manifest.version, "1.2.3");
+    }
+
+    #[test]
+    fn enable_disable_preserves_generated_config_in_the_library() {
+        let (temp, manager, archive, mut library) = demo_library("config-lifecycle");
+        assert_eq!(library.pending_archives().expect("scan downloads").len(), 1);
+        assert_eq!(
+            library.import_archive(&archive).expect("import archive"),
+            "Demo Mod"
+        );
+        assert!(
+            library
+                .pending_archives()
+                .expect("rescan downloads")
+                .is_empty()
+        );
+        let package = &library.store.packages[0];
+        assert!(!package.enabled);
+        assert_eq!(package.components.len(), 1);
+        assert_eq!(package.components[0].relative_dir, "DemoMod");
+        assert_eq!(package.components[0].unique_id, "Example.DemoMod");
+
+        let game = fake_game(&temp);
+        library.enable_package(1, &game).expect("enable package");
+        let link = game.join("Mods").join("DemoMod");
+        assert!(
+            is_directory_link(&link),
+            "game entry must be a directory link"
+        );
+        assert_eq!(
+            fs::read_to_string(link.join("Mod.dll")).expect("read linked DLL placeholder"),
+            "fake dll"
+        );
+
+        let generated = link.join("config.json");
+        fs::write(&generated, br#"{"Volume":0.7}"#).expect("write generated config through link");
+        let stored_config = manager
+            .join("Mods")
+            .join("1")
+            .join("DemoMod")
+            .join("config.json");
+        assert_eq!(
+            fs::read_to_string(&stored_config).expect("config recorded in library"),
+            r#"{"Volume":0.7}"#
+        );
+
+        library.disable_package(1, &game).expect("disable package");
+        assert!(!is_directory_link(&link));
+        assert!(!link.exists(), "deployment link must be gone");
+        assert!(
+            stored_config.is_file(),
+            "disabling must not delete runtime configuration"
+        );
+        assert!(
+            stored_config.with_file_name("Mod.dll").is_file(),
+            "disabling must not delete mod files"
+        );
+
+        library.enable_package(1, &game).expect("re-enable package");
+        assert_eq!(
+            fs::read_to_string(link.join("config.json")).expect("config after re-enable"),
+            r#"{"Volume":0.7}"#
+        );
+        library.disable_package(1, &game).expect("disable again");
+
+        let reloaded = ModLibrary::load(&manager).expect("reload library");
+        assert_eq!(reloaded.store.packages.len(), 1);
+        assert!(!reloaded.store.packages[0].enabled);
+    }
+
+    #[test]
+    fn existing_real_folder_is_never_overwritten_or_deleted() {
+        let (temp, _manager, archive, mut library) = demo_library("collision");
+        library.import_archive(&archive).expect("import archive");
+        let game = fake_game(&temp);
+        let existing = game.join("Mods").join("DemoMod");
+        fs::create_dir_all(&existing).expect("create existing folder");
+        fs::write(existing.join("keep.txt"), b"manual install").expect("write marker");
+
+        let error = library
+            .enable_package(1, &game)
+            .expect_err("collision must fail");
+        assert!(error.contains("已存在"));
+        assert_eq!(
+            fs::read_to_string(existing.join("keep.txt")).expect("existing file intact"),
+            "manual install"
+        );
+        assert!(!is_directory_link(&existing));
+        assert!(!library.store.packages[0].enabled);
+    }
+
+    #[test]
+    fn package_must_be_disabled_before_removal_and_download_is_kept() {
+        let (temp, manager, archive, mut library) = demo_library("remove");
+        library.import_archive(&archive).expect("import archive");
+        let game = fake_game(&temp);
+        library.enable_package(1, &game).expect("enable package");
+        let error = library
+            .remove_package(1)
+            .expect_err("enabled package cannot be removed");
+        assert!(error.contains("先停用"));
+        library.disable_package(1, &game).expect("disable package");
+        library.remove_package(1).expect("remove package");
+        assert!(!manager.join("Mods").join("1").exists());
+        assert!(archive.is_file(), "source download must remain");
+        assert!(library.pending_archives().expect("rescan").len() == 1);
+        let reloaded = ModLibrary::load(&manager).expect("reload library");
+        assert!(reloaded.store.packages.is_empty());
+    }
+
+    #[test]
+    fn nested_manifests_belong_to_their_parent_and_sibling_mods_are_separate() {
+        let temp = TempDir::new("component-discovery");
+        let archive = temp.0.join("bundle.zip");
+        let root_manifest = manifest("Root Mod", "Example.Root", "1.0.0");
+        let nested_manifest = manifest("Nested Component", "Example.Nested", "1.0.0");
+        let sibling_manifest = manifest("Sibling Mod", "Example.Sibling", "1.0.0");
+        write_archive(
+            &archive,
+            &[
+                ("Root/manifest.json", &root_manifest),
+                ("Root/Nested/manifest.json", &nested_manifest),
+                ("Sibling/manifest.json", &sibling_manifest),
+            ],
+        );
+        let manager = temp.0.join("LMManager");
+        fs::create_dir_all(manager.join("Downloads")).expect("create downloads");
+        let mut library = ModLibrary::load(&manager).expect("load library");
+        library.import_archive(&archive).expect("import bundle");
+        let components = &library.store.packages[0].components;
+        let mut relative_dirs: Vec<&str> = components
+            .iter()
+            .map(|component| component.relative_dir.as_str())
+            .collect();
+        relative_dirs.sort_unstable();
+        assert_eq!(relative_dirs, ["Root", "Sibling"]);
+    }
+
+    #[test]
+    fn unsafe_archive_paths_are_rejected() {
+        let temp = TempDir::new("unsafe-archive");
+        let archive = temp.0.join("unsafe.zip");
+        let manifest_text = manifest("Unsafe Mod", "Example.Unsafe", "1.0.0");
+        write_archive(
+            &archive,
+            &[
+                ("Unsafe/manifest.json", &manifest_text),
+                ("../outside.txt", "should not escape"),
+            ],
+        );
+        let manager = temp.0.join("LMManager");
+        fs::create_dir_all(manager.join("Downloads")).expect("create downloads");
+        let mut library = ModLibrary::load(&manager).expect("load library");
+        let error = library
+            .import_archive(&archive)
+            .expect_err("unsafe archive must fail");
+        assert!(error.contains("不安全的路径"));
+        assert!(!temp.0.join("outside.txt").exists());
+        assert!(library.store.packages.is_empty());
+    }
+
+    #[test]
+    fn manage_page_lists_library_entries_and_remaining_downloads() {
+        let (temp, manager_root, archive, mut library) = demo_library("manage-ui");
+        library.import_archive(&archive).expect("import first mod");
+        let second = manager_root.join("Downloads").join("Second Mod-2.zip");
+        write_demo_archive(&second, "SecondMod", "Second Mod", "Example.SecondMod");
+        let game = fake_game(&temp);
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut manager = ModManager::from_root(manager_root);
+        let texts = run_mods_frame(&ctx, &mut manager, &game);
+        for expected in [
+            "管理",
+            "模组库",
+            "配置保留",
+            "Demo Mod",
+            "未启用",
+            "启用",
+            "从库中移除",
+            "待导入的下载",
+            "Second Mod-2.zip",
+            "导入全部",
+        ] {
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text == expected || text.contains(expected)),
+                "missing text {expected:?} in {texts:#?}"
+            );
+        }
+        assert!(ctx.read_response(Id::unique(("mods_enable", 1))).is_some());
+        assert!(
+            ctx.read_response(Id::unique(("mods_import", "Second Mod-2.zip")))
+                .is_some()
+        );
+    }
+}

@@ -841,6 +841,51 @@ impl LocalizationKind {
 struct LocalizationEntry {
     target: LocalizationTarget,
     kind: LocalizationKind,
+    layout: Option<LocalizationLayout>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TranslationFile {
+    relative_path: PathBuf,
+    default_path: PathBuf,
+    chinese_path: PathBuf,
+    source_label: String,
+    chinese_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LocalizationLayout {
+    SingleFile(TranslationFile),
+    Directory { files: Vec<TranslationFile> },
+}
+
+impl LocalizationLayout {
+    fn files(&self) -> &[TranslationFile] {
+        match self {
+            Self::SingleFile(file) => std::slice::from_ref(file),
+            Self::Directory { files } => files,
+        }
+    }
+
+    fn is_directory(&self) -> bool {
+        matches!(self, Self::Directory { .. })
+    }
+
+    fn source_label(&self) -> &'static str {
+        if self.is_directory() {
+            "default/"
+        } else {
+            "default.json"
+        }
+    }
+
+    fn chinese_label(&self) -> &'static str {
+        if self.is_directory() {
+            "zh/"
+        } else {
+            "zh.json"
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -849,12 +894,95 @@ struct StringLeaf {
     text: String,
 }
 
-fn default_file(target: &LocalizationTarget) -> PathBuf {
-    target.i18n_dir.join("default.json")
-}
-
+#[cfg(test)]
 fn chinese_file(target: &LocalizationTarget) -> PathBuf {
     target.i18n_dir.join("zh.json")
+}
+
+fn discover_layout(i18n_dir: &Path) -> Option<LocalizationLayout> {
+    let entries = fs::read_dir(i18n_dir).ok()?;
+    let mut default_json = None;
+    let mut default_dir = None;
+    let mut chinese_json = None;
+    let mut chinese_dir = None;
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let path = entry.path();
+        match name.as_str() {
+            "default.json" if file_type.is_file() => default_json = Some(path),
+            "default" if file_type.is_dir() => default_dir = Some(path),
+            "zh.json" if file_type.is_file() => chinese_json = Some(path),
+            "zh" if file_type.is_dir() => chinese_dir = Some(path),
+            _ => {}
+        }
+    }
+    if let Some(default_path) = default_json {
+        return Some(LocalizationLayout::SingleFile(TranslationFile {
+            relative_path: PathBuf::new(),
+            default_path,
+            chinese_path: chinese_json.unwrap_or_else(|| i18n_dir.join("zh.json")),
+            source_label: "default.json".to_owned(),
+            chinese_label: "zh.json".to_owned(),
+        }));
+    }
+
+    let default_dir = default_dir?;
+    let relative_files = collect_translation_json_files(&default_dir);
+    if relative_files.is_empty() {
+        return None;
+    }
+    let chinese_dir = chinese_dir.unwrap_or_else(|| i18n_dir.join("zh"));
+    let files = relative_files
+        .into_iter()
+        .map(|relative_path| {
+            let display = relative_path.to_string_lossy().replace('\\', "/");
+            TranslationFile {
+                default_path: default_dir.join(&relative_path),
+                chinese_path: chinese_dir.join(&relative_path),
+                source_label: format!("default/{display}"),
+                chinese_label: format!("zh/{display}"),
+                relative_path,
+            }
+        })
+        .collect();
+    Some(LocalizationLayout::Directory { files })
+}
+
+fn collect_translation_json_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![PathBuf::new()];
+    while let Some(relative) = stack.pop() {
+        let directory = if relative.as_os_str().is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(&relative)
+        };
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let child = relative.join(entry.file_name());
+            if file_type.is_dir() {
+                stack.push(child);
+            } else if file_type.is_file()
+                && entry
+                    .path()
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+            {
+                files.push(child);
+            }
+        }
+    }
+    files.sort();
+    files
 }
 
 fn read_json_file(path: &Path, label: &str) -> Result<Value, String> {
@@ -957,37 +1085,49 @@ fn missing_leaves(default: &Value, chinese: Option<&Value>) -> Result<Vec<String
 }
 
 fn inspect_target(target: &LocalizationTarget) -> LocalizationKind {
-    let default_path = default_file(target);
-    if !default_path.is_file() {
+    let Some(layout) = discover_layout(&target.i18n_dir) else {
         return LocalizationKind::NoDefault;
-    }
-    let default = match read_json_file(&default_path, "default.json") {
-        Ok(value) => value,
-        Err(error) => return LocalizationKind::InvalidDefault(error),
     };
-    let default_leaves = match flatten_string_leaves(&default) {
-        Ok(leaves) => leaves,
-        Err(error) => {
-            return LocalizationKind::InvalidDefault(format!("default.json {error}"));
+    inspect_layout(&layout)
+}
+
+fn inspect_layout(layout: &LocalizationLayout) -> LocalizationKind {
+    let mut total = 0usize;
+    let mut present = 0usize;
+    let mut any_chinese = false;
+    for file in layout.files() {
+        let default = match read_json_file(&file.default_path, &file.source_label) {
+            Ok(value) => value,
+            Err(error) => return LocalizationKind::InvalidDefault(error),
+        };
+        let default_leaves = match flatten_string_leaves(&default) {
+            Ok(leaves) => leaves,
+            Err(error) => {
+                return LocalizationKind::InvalidDefault(format!("{} {error}", file.source_label));
+            }
+        };
+        total += default_leaves.len();
+        if file.chinese_path.exists() {
+            any_chinese = true;
+            let chinese = match read_json_file(&file.chinese_path, &file.chinese_label) {
+                Ok(value) => value,
+                Err(error) => return LocalizationKind::InvalidTranslation(error),
+            };
+            if !chinese.is_object() {
+                return LocalizationKind::InvalidTranslation(format!(
+                    "{} 顶层必须是 JSON 对象。",
+                    file.chinese_label
+                ));
+            }
+            present += default_leaves
+                .iter()
+                .filter(|leaf| lookup_translation(&chinese, &leaf.path).is_some())
+                .count();
         }
-    };
-    let total = default_leaves.len();
-    let chinese_path = chinese_file(target);
-    if !chinese_path.exists() {
-        return LocalizationKind::Missing { total };
     }
-    let chinese = match read_json_file(&chinese_path, "zh.json") {
-        Ok(value) => value,
-        Err(error) => return LocalizationKind::InvalidTranslation(error),
-    };
-    if !chinese.is_object() {
-        return LocalizationKind::InvalidTranslation("zh.json 顶层必须是 JSON 对象。".to_owned());
-    }
-    let present = default_leaves
-        .iter()
-        .filter(|leaf| lookup_translation(&chinese, &leaf.path).is_some())
-        .count();
-    if present == total {
+    if !any_chinese {
+        LocalizationKind::Missing { total }
+    } else if present == total {
         LocalizationKind::Complete { total }
     } else {
         LocalizationKind::Incomplete {
@@ -999,8 +1139,13 @@ fn inspect_target(target: &LocalizationTarget) -> LocalizationKind {
 }
 
 fn entry_from_target(target: LocalizationTarget) -> LocalizationEntry {
+    let layout = discover_layout(&target.i18n_dir);
     let kind = inspect_target(&target);
-    LocalizationEntry { target, kind }
+    LocalizationEntry {
+        target,
+        kind,
+        layout,
+    }
 }
 
 fn sort_entries(entries: &mut [LocalizationEntry]) {
@@ -1059,7 +1204,7 @@ fn summary_text(entries: &[LocalizationEntry]) -> String {
     if summary.total == 0 {
         return "扫描完成，但模组库中没有找到带 i18n 的组件。".to_owned();
     }
-    let mut parts = vec![format!("{} 个缺少 zh.json", summary.missing)];
+    let mut parts = vec![format!("{} 个缺少中文翻译", summary.missing)];
     if summary.incomplete > 0 {
         parts.push(format!("{} 个不完整", summary.incomplete));
     }
@@ -1205,11 +1350,11 @@ impl LocalizationManager {
                 LocalizationNote {
                     text: if run.translated > 0 {
                         format!(
-                            "已为“{name}”补齐 {} 条译文，zh.json 已保存。",
+                            "已为“{name}”补齐 {} 条译文，中文翻译已保存。",
                             run.translated
                         )
                     } else {
-                        format!("“{name}”的 zh.json 已经完整，无需修改。")
+                        format!("“{name}”的中文翻译已经完整，无需修改。")
                     },
                     color: theme::SUCCESS,
                 },
@@ -1248,6 +1393,7 @@ impl LocalizationManager {
     fn refresh_entries(&mut self) {
         for entry in &mut self.entries {
             entry.kind = inspect_target(&entry.target);
+            entry.layout = discover_layout(&entry.target.i18n_dir);
         }
         sort_entries(&mut self.entries);
     }
@@ -1621,7 +1767,17 @@ fn localization_card(
     action: &mut LocalizationAction,
 ) {
     let target = &entry.target;
-    let (badge, foreground, background, dot) = badge_style(&entry.kind);
+    let layout = entry.layout.as_ref();
+    let directory_layout = layout.is_some_and(LocalizationLayout::is_directory);
+    let source_label = layout
+        .map(LocalizationLayout::source_label)
+        .unwrap_or("默认语言文件");
+    let chinese_label = layout
+        .map(LocalizationLayout::chinese_label)
+        .unwrap_or("中文翻译");
+    let file_count = layout.map_or(0, |layout| layout.files().len());
+    let action_label = translation_action_label(&entry.kind, layout);
+    let (badge, foreground, background, dot) = badge_style(&entry.kind, layout);
     Frame::new()
         .fill(theme::CARD_BG)
         .stroke(Stroke::new(1.0, theme::CARD_BORDER))
@@ -1665,9 +1821,15 @@ fn localization_card(
             ui.add_space(7.0);
             let (body, body_color) = match &entry.kind {
                 LocalizationKind::Missing { total } => (
-                    format!(
-                        "default.json 中有 {total} 条可翻译文本。点击“生成 zh.json”会让 AI 创建完整译文。"
-                    ),
+                    if directory_layout {
+                        format!(
+                            "{source_label} 下 {file_count} 个文件共有 {total} 条可翻译文本。点击“{action_label}”会让 AI 创建 {chinese_label} 中的译文。"
+                        )
+                    } else {
+                        format!(
+                            "{source_label} 中有 {total} 条可翻译文本。点击“{action_label}”会让 AI 创建完整译文。"
+                        )
+                    },
                     theme::TEXT_SECONDARY,
                 ),
                 LocalizationKind::Incomplete {
@@ -1675,17 +1837,32 @@ fn localization_card(
                     present,
                     missing,
                 } => (
-                    format!(
-                        "default.json 共 {total} 条，zh.json 已有 {present} 条。AI 只补缺失的 {missing} 条，不覆盖已有译文。"
-                    ),
+                    if directory_layout {
+                        format!(
+                            "{source_label} 下 {file_count} 个文件共 {total} 条，{chinese_label} 已有 {present} 条。AI 只补缺失的 {missing} 条，不覆盖已有译文。"
+                        )
+                    } else {
+                        format!(
+                            "{source_label} 共 {total} 条，{chinese_label} 已有 {present} 条。AI 只补缺失的 {missing} 条，不覆盖已有译文。"
+                        )
+                    },
                     theme::TEXT_SECONDARY,
                 ),
                 LocalizationKind::Complete { total } => (
-                    format!("zh.json 已包含 default.json 的全部 {total} 条可翻译文本。"),
+                    if directory_layout {
+                        format!(
+                            "{chinese_label} 已包含 {source_label} 下 {file_count} 个文件的全部 {total} 条可翻译文本。"
+                        )
+                    } else {
+                        format!(
+                            "{chinese_label} 已包含 {source_label} 的全部 {total} 条可翻译文本。"
+                        )
+                    },
                     theme::TEXT_SECONDARY,
                 ),
                 LocalizationKind::NoDefault => (
-                    "这个 i18n 目录没有 default.json，无法比较或生成。".to_owned(),
+                    "没有找到 default.json 或 default/ 目录中的 JSON 翻译文件，无法比较或生成。"
+                        .to_owned(),
                     theme::WARNING,
                 ),
                 LocalizationKind::InvalidDefault(error)
@@ -1753,11 +1930,6 @@ fn localization_card(
                     },
                 );
             } else {
-                let label = match &entry.kind {
-                    LocalizationKind::Missing { .. } => "生成 zh.json",
-                    LocalizationKind::Incomplete { .. } => "完善 zh.json",
-                    _ => "生成 zh.json",
-                };
                 ui.allocate_ui_with_layout(
                     vec2(ui.available_width(), 42.0),
                     Layout::right_to_left(Align::Center),
@@ -1765,7 +1937,7 @@ fn localization_card(
                         if action_button(
                             ui,
                             Id::unique(("localization_generate", index)),
-                            label,
+                            action_label,
                             ButtonKind::Primary,
                             ai_ready && !any_job,
                         ) {
@@ -1777,10 +1949,31 @@ fn localization_card(
         });
 }
 
-fn badge_style(kind: &LocalizationKind) -> (String, Color32, Color32, Color32) {
+fn translation_action_label(
+    kind: &LocalizationKind,
+    layout: Option<&LocalizationLayout>,
+) -> &'static str {
+    let directory = layout.is_some_and(LocalizationLayout::is_directory);
+    match (kind, directory) {
+        (LocalizationKind::Incomplete { .. }, true) => "完善中文翻译",
+        (LocalizationKind::Incomplete { .. }, false) => "完善 zh.json",
+        (_, true) => "生成中文翻译",
+        (_, false) => "生成 zh.json",
+    }
+}
+
+fn badge_style(
+    kind: &LocalizationKind,
+    layout: Option<&LocalizationLayout>,
+) -> (String, Color32, Color32, Color32) {
+    let directory = layout.is_some_and(LocalizationLayout::is_directory);
     match kind {
         LocalizationKind::Missing { .. } => (
-            "缺少 zh.json".to_owned(),
+            if directory {
+                "缺少 zh/".to_owned()
+            } else {
+                "缺少 zh.json".to_owned()
+            },
             Color32::from_rgb(166, 98, 18),
             Color32::from_rgb(255, 243, 224),
             Color32::from_rgb(221, 152, 58),
@@ -1798,7 +1991,7 @@ fn badge_style(kind: &LocalizationKind) -> (String, Color32, Color32, Color32) {
             Color32::from_rgb(34, 166, 123),
         ),
         LocalizationKind::NoDefault => (
-            "缺少 default.json".to_owned(),
+            "缺少默认语言文件".to_owned(),
             Color32::from_rgb(166, 98, 18),
             Color32::from_rgb(255, 243, 224),
             Color32::from_rgb(221, 152, 58),
@@ -2079,38 +2272,37 @@ fn set_translation(root: &mut Map<String, Value>, path: &[String], text: String)
     true
 }
 
-fn load_chinese_for_edit(target: &LocalizationTarget) -> Result<Map<String, Value>, String> {
-    let path = chinese_file(target);
-    if !path.exists() {
+fn load_chinese_for_edit(file: &TranslationFile) -> Result<Map<String, Value>, String> {
+    if !file.chinese_path.exists() {
         return Ok(Map::new());
     }
-    let value = read_json_file(&path, "zh.json")?;
+    let value = read_json_file(&file.chinese_path, &file.chinese_label)?;
     value
         .as_object()
         .cloned()
-        .ok_or_else(|| "zh.json 顶层必须是 JSON 对象。".to_owned())
+        .ok_or_else(|| format!("{} 顶层必须是 JSON 对象。", file.chinese_label))
 }
 
-fn save_chinese(target: &LocalizationTarget, root: Map<String, Value>) -> Result<(), String> {
+fn save_chinese(file: &TranslationFile, root: Map<String, Value>) -> Result<(), String> {
     let mut data = serde_json::to_vec_pretty(&Value::Object(root))
-        .map_err(|error| format!("无法生成 zh.json：{error}"))?;
+        .map_err(|error| format!("无法生成 {}：{error}", file.chinese_label))?;
     data.push(b'\n');
-    atomic_write(&chinese_file(target), &data, false)
+    atomic_write(&file.chinese_path, &data, false)
 }
 
 fn merge_batch(
-    target: &LocalizationTarget,
+    file: &TranslationFile,
     leaves: &[StringLeaf],
     translations: &[String],
 ) -> Result<usize, String> {
-    let mut root = load_chinese_for_edit(target)?;
+    let mut root = load_chinese_for_edit(file)?;
     let mut inserted = 0;
     for (leaf, translation) in leaves.iter().zip(translations.iter()) {
         if set_translation(&mut root, &leaf.path, translation.clone()) {
             inserted += 1;
         }
     }
-    save_chinese(target, root)?;
+    save_chinese(file, root)?;
     Ok(inserted)
 }
 
@@ -2125,6 +2317,11 @@ where
     F: FnMut(&AiConfig, &str, &str) -> Result<String, String>,
 {
     config.validate()?;
+    let Some(layout) = discover_layout(&target.i18n_dir) else {
+        return Err(
+            "i18n 目录中没有找到 default.json 或 default/ 目录中的 JSON 翻译文件。".to_owned(),
+        );
+    };
     let inspection = inspect_target(target);
     if matches!(inspection, LocalizationKind::Complete { .. }) {
         return Ok(LocalizationRun {
@@ -2134,53 +2331,54 @@ where
     }
     if !inspection.is_actionable() {
         return Err(match inspection {
-            LocalizationKind::NoDefault => "i18n 目录中缺少 default.json。".to_owned(),
+            LocalizationKind::NoDefault => "i18n 目录中没有找到默认语言翻译文件。".to_owned(),
             LocalizationKind::InvalidDefault(error)
             | LocalizationKind::InvalidTranslation(error) => error,
             _ => "当前汉化状态无法处理。".to_owned(),
         });
     }
-    let default = read_json_file(&default_file(target), "default.json")?;
-    let chinese_path = chinese_file(target);
-    let had_chinese = chinese_path.exists();
-    let chinese = if had_chinese {
-        Some(read_json_file(&chinese_path, "zh.json")?)
-    } else {
-        None
-    };
-    let missing = missing_leaves(&default, chinese.as_ref())?;
-    if !had_chinese && missing.is_empty() {
-        save_chinese(target, Map::new())?;
-        return Ok(LocalizationRun {
-            translated: 0,
-            cancelled: false,
-        });
+    let mut work = Vec::new();
+    let mut total = 0usize;
+    for file in layout.files() {
+        let default = read_json_file(&file.default_path, &file.source_label)?;
+        let chinese = if file.chinese_path.exists() {
+            Some(read_json_file(&file.chinese_path, &file.chinese_label)?)
+        } else {
+            None
+        };
+        let missing = missing_leaves(&default, chinese.as_ref())?;
+        total += missing.len();
+        work.push((file.clone(), missing));
     }
-    let total = missing.len();
     let mut translated = 0;
-    for batch in batch_chunks(&missing) {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(LocalizationRun {
-                translated,
-                cancelled: true,
-            });
+    for (file, missing) in work {
+        if missing.is_empty() {
+            if !file.chinese_path.exists() {
+                save_chinese(&file, Map::new())?;
+            }
+            continue;
         }
-        let translations = translate_batch_with(config, target, batch, &mut transport)?;
-        let inserted = merge_batch(target, batch, &translations)?;
-        translated += inserted;
-        let _ = sender.send(LocalizationEvent::Progress {
-            completed: translated,
-            total,
-        });
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(LocalizationRun {
-                translated,
-                cancelled: true,
+        for batch in batch_chunks(&missing) {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(LocalizationRun {
+                    translated,
+                    cancelled: true,
+                });
+            }
+            let translations = translate_batch_with(config, target, batch, &mut transport)?;
+            let inserted = merge_batch(&file, batch, &translations)?;
+            translated += inserted;
+            let _ = sender.send(LocalizationEvent::Progress {
+                completed: translated,
+                total,
             });
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(LocalizationRun {
+                    translated,
+                    cancelled: true,
+                });
+            }
         }
-    }
-    if !had_chinese && !chinese_path.exists() {
-        save_chinese(target, Map::new())?;
     }
     Ok(LocalizationRun {
         translated,
@@ -2249,6 +2447,25 @@ mod tests {
             enabled: true,
             i18n_dir,
         }
+    }
+
+    fn directory_target(i18n_dir: PathBuf) -> LocalizationTarget {
+        LocalizationTarget {
+            package_id: 38,
+            package_name: "Mod Name Tooltip".to_owned(),
+            component_name: "Mod Name Tooltip".to_owned(),
+            unique_id: "mushymato.ModNameTooltip".to_owned(),
+            enabled: true,
+            i18n_dir,
+        }
+    }
+
+    fn write_language_json(i18n_dir: &Path, language: &str, relative: &str, content: &str) {
+        let path = i18n_dir.join(language).join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create language directory");
+        }
+        fs::write(path, content).expect("write language JSON");
     }
 
     fn read_json(path: &Path) -> Value {
@@ -2466,6 +2683,87 @@ mod tests {
     }
 
     #[test]
+    fn directory_layout_aggregates_multiple_language_files() {
+        let temp = TempDir::new("directory-inspection");
+        let i18n = temp.0.join("i18n");
+        let defaults = [
+            ("config.json", r#"{"a":"A","b":"B"}"#),
+            (
+                "mod-names.json",
+                r#"{"STARDEW_VALLEY":"Stardew Valley","mushymato.ModNameTooltip":"Mod Name Tooltip"}"#,
+            ),
+            (
+                "wildtree.json",
+                r#"{"tree.name.1":"Oak Tree","tree.name.2":"Maple Tree"}"#,
+            ),
+            ("nested/extra.json", r#"{"extra":"Extra"}"#),
+        ];
+        let chinese = [
+            ("config.json", r#"{"a":"甲","b":"乙"}"#),
+            (
+                "mod-names.json",
+                r#"{"STARDEW_VALLEY":"星露谷物语","mushymato.ModNameTooltip":"模组名称显示"}"#,
+            ),
+            (
+                "wildtree.json",
+                r#"{"tree.name.1":"橡树","tree.name.2":"枫树"}"#,
+            ),
+            ("nested/extra.json", r#"{"extra":"额外"}"#),
+        ];
+        for (relative, content) in defaults {
+            write_language_json(&i18n, "default", relative, content);
+        }
+        for (relative, content) in chinese {
+            write_language_json(&i18n, "zh", relative, content);
+        }
+        let target = directory_target(i18n.clone());
+        let layout = discover_layout(&i18n).expect("directory layout");
+        assert!(layout.is_directory());
+        assert_eq!(layout.source_label(), "default/");
+        assert_eq!(layout.chinese_label(), "zh/");
+        assert_eq!(
+            layout
+                .files()
+                .iter()
+                .map(|file| file.source_label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "default/config.json",
+                "default/mod-names.json",
+                "default/nested/extra.json",
+                "default/wildtree.json",
+            ]
+        );
+        assert_eq!(
+            inspect_target(&target),
+            LocalizationKind::Complete { total: 7 }
+        );
+
+        fs::remove_file(i18n.join("zh").join("wildtree.json"))
+            .expect("remove one translation file");
+        assert_eq!(
+            inspect_target(&target),
+            LocalizationKind::Incomplete {
+                total: 7,
+                present: 5,
+                missing: 2,
+            }
+        );
+
+        fs::remove_dir_all(i18n.join("zh")).expect("remove translation directory");
+        assert_eq!(
+            inspect_target(&target),
+            LocalizationKind::Missing { total: 7 }
+        );
+
+        write_language_json(&i18n, "zh", "config.json", "{");
+        assert!(matches!(
+            inspect_target(&target),
+            LocalizationKind::InvalidTranslation(_)
+        ));
+    }
+
+    #[test]
     fn placeholder_tokens_cover_smapi_positional_and_printf_tokens() {
         assert_eq!(
             placeholder_tokens("Hi {{name}}, {0}, %s, %1$s and 50%"),
@@ -2647,6 +2945,103 @@ mod tests {
             inspect_target(&target),
             LocalizationKind::Complete { total: 35 }
         );
+    }
+
+    #[test]
+    fn directory_translation_job_creates_all_missing_language_files() {
+        let temp = TempDir::new("directory-create");
+        let i18n = temp.0.join("i18n");
+        write_language_json(&i18n, "default", "config.json", r#"{"a":"A","b":"B"}"#);
+        write_language_json(&i18n, "default", "mod-names.json", r#"{"m":"M"}"#);
+        write_language_json(&i18n, "default", "wildtree.json", r#"{"t":"T"}"#);
+        let target = directory_target(i18n.clone());
+        let config = sample_config(AiProvider::OpenAi, "https://api.openai.com/v1");
+        let cancel = AtomicBool::new(false);
+        let (sender, _receiver) = mpsc::channel();
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let recorded = prompts.clone();
+        let result = run_translation_job(
+            &target,
+            &config,
+            &cancel,
+            &sender,
+            move |config, system, user| {
+                recorded.lock().unwrap().push(user.to_owned());
+                echo_batch(config, system, user)
+            },
+        )
+        .expect("create directory translations");
+        assert_eq!(result.translated, 4);
+        assert!(!result.cancelled);
+        assert_eq!(
+            inspect_target(&target),
+            LocalizationKind::Complete { total: 4 }
+        );
+
+        let prompts = prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 3);
+        let texts_for = |prompt: &str| -> Vec<String> {
+            let start = prompt.find('[').expect("prompt entries");
+            let items: Vec<Value> =
+                serde_json::from_str(&prompt[start..]).expect("parse prompt entries");
+            items
+                .iter()
+                .map(|item| item["text"].as_str().expect("source text").to_owned())
+                .collect()
+        };
+        assert_eq!(texts_for(&prompts[0]), ["A", "B"]);
+        assert_eq!(texts_for(&prompts[1]), ["M"]);
+        assert_eq!(texts_for(&prompts[2]), ["T"]);
+
+        let config_saved = read_json(&i18n.join("zh").join("config.json"));
+        assert_eq!(config_saved["a"], "中文 A");
+        assert_eq!(config_saved["b"], "中文 B");
+        let names_saved = read_json(&i18n.join("zh").join("mod-names.json"));
+        assert_eq!(names_saved["m"], "中文 M");
+        let trees_saved = read_json(&i18n.join("zh").join("wildtree.json"));
+        assert_eq!(trees_saved["t"], "中文 T");
+    }
+
+    #[test]
+    fn directory_translation_job_preserves_existing_partial_files() {
+        let temp = TempDir::new("directory-partial");
+        let i18n = temp.0.join("i18n");
+        write_language_json(&i18n, "default", "config.json", r#"{"a":"A","b":"B"}"#);
+        write_language_json(&i18n, "default", "mod-names.json", r#"{"m":"M"}"#);
+        write_language_json(&i18n, "zh", "config.json", r#"{"a":"已有"}"#);
+        let target = directory_target(i18n.clone());
+        let config = sample_config(AiProvider::OpenAi, "https://api.openai.com/v1");
+        let cancel = AtomicBool::new(false);
+        let (sender, _receiver) = mpsc::channel();
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let recorded = prompts.clone();
+        let result = run_translation_job(
+            &target,
+            &config,
+            &cancel,
+            &sender,
+            move |config, system, user| {
+                recorded.lock().unwrap().push(user.to_owned());
+                echo_batch(config, system, user)
+            },
+        )
+        .expect("complete partial directory translations");
+        assert_eq!(result.translated, 2);
+        assert_eq!(
+            inspect_target(&target),
+            LocalizationKind::Complete { total: 3 }
+        );
+
+        let prompts = prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[0].contains("\"B\""));
+        assert!(!prompts[0].contains("\"A\""));
+        assert!(prompts[1].contains("\"M\""));
+        let config_saved = read_json(&i18n.join("zh").join("config.json"));
+        assert_eq!(config_saved["a"], "已有");
+        assert_eq!(config_saved["b"], "中文 B");
+        let names_saved = read_json(&i18n.join("zh").join("mod-names.json"));
+        assert_eq!(names_saved["m"], "中文 M");
     }
 
     #[test]
@@ -3087,7 +3482,7 @@ mod tests {
             1.5,
         );
         for expected in [
-            "发现 1 个 i18n 目录：1 个缺少 zh.json。",
+            "发现 1 个 i18n 目录：1 个缺少中文翻译。",
             "Demo Mod",
             "缺少 zh.json",
             "生成 zh.json",
@@ -3109,6 +3504,63 @@ mod tests {
                 .any(|text| text.contains("尚未配置 AI 翻译接口"))
         );
         assert!(texts.iter().any(|text| text == "前往设置"));
+    }
+
+    #[test]
+    fn directory_layout_card_uses_directory_labels_and_complete_status() {
+        let temp = TempDir::new("directory-ui");
+        let i18n = temp.0.join("i18n");
+        write_language_json(&i18n, "default", "config.json", r#"{"a":"A","b":"B"}"#);
+        write_language_json(&i18n, "default", "mod-names.json", r#"{"m":"M"}"#);
+        let config = sample_config(AiProvider::OpenAi, "https://api.openai.com/v1");
+        let mut mods = ModManager::from_root(temp.0.join("unused"));
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut manager = LocalizationManager {
+            entries: vec![entry_from_target(directory_target(i18n.clone()))],
+            scanned: true,
+            ..LocalizationManager::default()
+        };
+
+        let texts = run_localization_frame(
+            &ctx,
+            &mut manager,
+            Some(&config),
+            &mut mods,
+            Vec::new(),
+            0.0,
+        );
+        for expected in [
+            "发现 1 个 i18n 目录：1 个缺少中文翻译。",
+            "缺少 zh/",
+            "生成中文翻译",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:#?}"
+            );
+        }
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("default/ 下 2 个文件共有 3 条可翻译文本"))
+        );
+
+        write_language_json(&i18n, "zh", "config.json", r#"{"a":"甲","b":"乙"}"#);
+        write_language_json(&i18n, "zh", "mod-names.json", r#"{"m":"名"}"#);
+        manager.refresh_entries();
+        let texts = run_localization_frame(
+            &ctx,
+            &mut manager,
+            Some(&config),
+            &mut mods,
+            Vec::new(),
+            1.0,
+        );
+        assert!(texts.iter().any(|text| text == "汉化完整"));
+        assert!(texts.iter().any(|text| {
+            text == "zh/ 已包含 default/ 下 2 个文件的全部 3 条可翻译文本。"
+        }));
     }
 
     #[test]

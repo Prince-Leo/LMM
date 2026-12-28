@@ -275,14 +275,14 @@ fn features_card(ui: &mut Ui, compact: bool) {
     let features = [
         AboutFeature {
             title: "模组库管理",
-            description: "导入本地或下载的模组包，在管理页用开关控制是否部署到游戏。",
+            description: "导入本地或下载的模组包，检查 Nexus 更新，并用开关控制是否部署到游戏。",
             icon: NavIcon::Manage,
             color: theme::ACCENT,
             tile: Color32::from_rgb(240, 238, 255),
         },
         AboutFeature {
             title: "下载与导入",
-            description: "接收 nxm:// 链接，把文件下载到 Downloads 后一键导入模组库。",
+            description: "接收 nxm:// 链接，把文件下载到 Downloads 后导入；新版可原地更新已有模组。",
             icon: NavIcon::Download,
             color: Color32::from_rgb(58, 111, 210),
             tile: Color32::from_rgb(234, 242, 255),
@@ -296,7 +296,7 @@ fn features_card(ui: &mut Ui, compact: bool) {
         },
         AboutFeature {
             title: "AI 汉化",
-            description: "扫描模组中的 i18n 文本，只补缺失的中文翻译，已有译文会保留。",
+            description: "发送完整的原文和现有译文，补全缺失、改进已有译文，并支持重新汉化。",
             icon: NavIcon::Localize,
             color: theme::WARNING,
             tile: Color32::from_rgb(255, 243, 224),

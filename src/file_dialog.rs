@@ -11,16 +11,6 @@ pub(crate) fn pick_zip_file(
     pick_file(initial_dir, title, &filter_text)
 }
 
-/// 打开系统文件选择窗口，选择一张可作为替换内容的图片。
-#[cfg(target_os = "windows")]
-pub(crate) fn pick_image_file(initial_dir: &Path, title: &str) -> Result<Option<PathBuf>, String> {
-    pick_file(
-        initial_dir,
-        title,
-        "图片文件 (*.png;*.jpg;*.jpeg;*.webp)\0*.png;*.jpg;*.jpeg;*.webp\0所有文件 (*.*)\0*.*\0\0",
-    )
-}
-
 #[cfg(target_os = "windows")]
 fn pick_file(
     initial_dir: &Path,
@@ -77,14 +67,6 @@ pub(crate) fn pick_zip_file(
     _initial_dir: &Path,
     _title: &str,
     _filter_label: &str,
-) -> Result<Option<PathBuf>, String> {
-    Err("当前平台不支持系统文件选择窗口。".to_owned())
-}
-
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn pick_image_file(
-    _initial_dir: &Path,
-    _title: &str,
 ) -> Result<Option<PathBuf>, String> {
     Err("当前平台不支持系统文件选择窗口。".to_owned())
 }

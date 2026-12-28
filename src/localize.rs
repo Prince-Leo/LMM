@@ -477,7 +477,7 @@ impl AiSettings {
             ui.add(
                 Label::new(
                     RichText::new(
-                        "此配置用于“汉化”页：只发送 default.json 中缺失的条目，不会发送模组文件或已有译文。配置保存在 LMManager\\ai_config.json，API Key 仅保存在本机文件中。",
+                        "此配置用于“汉化”页：AI 会读取 default.json 的内容和对应的现有 zh.json（如有），只返回需要新增或修改的译文，不会发送本地路径。配置保存在 LMManager\\ai_config.json，API Key 仅保存在本机文件中。",
                     )
                     .font(theme::regular(12.5))
                     .color(theme::TEXT_MUTED),

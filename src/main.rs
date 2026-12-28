@@ -14,7 +14,6 @@ mod mods;
 mod nxm;
 mod stardew;
 mod theme;
-mod workshop;
 
 use app::LmmApp;
 use eframe::egui;

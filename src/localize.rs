@@ -1912,25 +1912,53 @@ fn parse_translations_response(
 
 fn extract_json_value(response: &str) -> Result<Value, String> {
     let trimmed = response.trim();
-    if let Ok(value) = serde_json::from_str(trimmed) {
-        return Ok(value);
+    let mut sources = vec![trimmed];
+    if let Some(unfenced) = strip_code_fence(trimmed) {
+        sources.push(unfenced);
     }
-    if let Some(unfenced) = strip_code_fence(trimmed)
-        && let Ok(value) = serde_json::from_str(unfenced)
-    {
-        return Ok(value);
+    let mut last_error = None;
+    for source in sources {
+        let sanitized = relax_json_string_escapes(&strip_jsonc(source));
+        for candidate in [source, sanitized.as_str()] {
+            match parse_first_json_value(candidate) {
+                Ok(value) => return Ok(value),
+                Err(error) => last_error = Some(error),
+            }
+        }
     }
-    let start = trimmed
-        .find('{')
-        .ok_or_else(|| "AI 没有返回 JSON 对象。".to_owned())?;
-    let end = trimmed
-        .rfind('}')
-        .ok_or_else(|| "AI 没有返回完整的 JSON 对象。".to_owned())?;
-    if end <= start {
-        return Err("AI 没有返回完整的 JSON 对象。".to_owned());
+    Err(match last_error {
+        Some(error) => format!("无法解析 AI 返回的 JSON：{error}"),
+        None => "AI 没有返回 JSON 对象。".to_owned(),
+    })
+}
+
+/// 只读取响应中的第一个完整 JSON 值，忽略模型附加的说明或多余的尾随内容。
+fn parse_first_json_value(response: &str) -> Result<Value, String> {
+    let trimmed = response.trim();
+    if trimmed.is_empty() {
+        return Err("AI 没有返回 JSON 内容。".to_owned());
     }
-    serde_json::from_str(&trimmed[start..=end])
-        .map_err(|error| format!("无法解析 AI 返回的 JSON：{error}"))
+    let mut last_error = None;
+    let mut stream_started = false;
+    for (index, character) in trimmed.char_indices() {
+        if character != '{' && character != '[' {
+            continue;
+        }
+        stream_started = true;
+        let mut values = serde_json::Deserializer::from_str(&trimmed[index..]).into_iter::<Value>();
+        match values.next() {
+            Some(Ok(value)) => return Ok(value),
+            Some(Err(error)) => last_error = Some(error.to_string()),
+            None => {}
+        }
+    }
+    Err(if let Some(error) = last_error {
+        error
+    } else if stream_started {
+        "AI 没有返回完整的 JSON 对象。".to_owned()
+    } else {
+        "AI 没有返回 JSON 对象。".to_owned()
+    })
 }
 
 fn strip_code_fence(text: &str) -> Option<&str> {
@@ -2488,6 +2516,23 @@ mod tests {
         let direct = r#"{"1":"你好 {{name}}","2":"数量 {0}"}"#;
         assert_eq!(
             parse_translations_response(direct, &entries).expect("parse direct response"),
+            ["你好 {{name}}", "数量 {0}"]
+        );
+        let trailing = "{\"translations\":{\"1\":\"你好 {{name}}\",\"2\":\"数量 {0}\"}}\n\n说明：以上译文保留了 {{name}} 和 {0}。";
+        assert_eq!(
+            parse_translations_response(trailing, &entries).expect("ignore trailing explanation"),
+            ["你好 {{name}}", "数量 {0}"]
+        );
+        let trailing_object =
+            r#"{"translations":{"1":"你好 {{name}}","2":"数量 {0}"}} {"note":"ignored"}"#;
+        assert_eq!(
+            parse_translations_response(trailing_object, &entries)
+                .expect("ignore trailing JSON value"),
+            ["你好 {{name}}", "数量 {0}"]
+        );
+        let relaxed = "{ // translator note\n\"translations\":{\"1\":\"你好 {{name}}\",\"2\":\"数量 {0}\",},\n}";
+        assert_eq!(
+            parse_translations_response(relaxed, &entries).expect("tolerate trailing comma"),
             ["你好 {{name}}", "数量 {0}"]
         );
 

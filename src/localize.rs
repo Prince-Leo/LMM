@@ -1111,12 +1111,20 @@ struct LocalizationNote {
     color: Color32,
 }
 
+#[derive(Debug, Clone)]
+struct LocalizationRowNotice {
+    target_dir: PathBuf,
+    text: String,
+    color: Color32,
+}
+
 #[derive(Default)]
 pub(crate) struct LocalizationManager {
     entries: Vec<LocalizationEntry>,
     scanned: bool,
     job: Option<LocalizationJob>,
     notice: Option<LocalizationNote>,
+    row_notice: Option<LocalizationRowNotice>,
 }
 
 impl LocalizationManager {
@@ -1167,40 +1175,74 @@ impl LocalizationManager {
         let target = job.target.clone();
         self.refresh_entries();
         let name = display_name(&target);
-        self.notice = Some(match result {
-            Ok(run) if run.cancelled => LocalizationNote {
-                text: if run.translated > 0 {
+        let (notice, row_notice) = match result {
+            Ok(run) if run.cancelled => {
+                let text = if run.translated > 0 {
                     format!(
                         "已取消“{name}”的 AI 翻译，已保存此前完成的 {} 条译文。",
                         run.translated
                     )
                 } else {
                     format!("已取消“{name}”的 AI 翻译，未写入新的译文。")
+                };
+                (
+                    LocalizationNote {
+                        text,
+                        color: theme::WARNING,
+                    },
+                    Some(LocalizationRowNotice {
+                        target_dir: target.i18n_dir.clone(),
+                        text: if run.translated > 0 {
+                            format!("已取消；已保存此前完成的 {} 条译文。", run.translated)
+                        } else {
+                            "已取消，未写入新的译文。".to_owned()
+                        },
+                        color: theme::WARNING,
+                    }),
+                )
+            }
+            Ok(run) => (
+                LocalizationNote {
+                    text: if run.translated > 0 {
+                        format!(
+                            "已为“{name}”补齐 {} 条译文，zh.json 已保存。",
+                            run.translated
+                        )
+                    } else {
+                        format!("“{name}”的 zh.json 已经完整，无需修改。")
+                    },
+                    color: theme::SUCCESS,
                 },
-                color: theme::WARNING,
-            },
-            Ok(run) => LocalizationNote {
-                text: if run.translated > 0 {
-                    format!(
-                        "已为“{name}”补齐 {} 条译文，zh.json 已保存。",
-                        run.translated
-                    )
-                } else {
-                    format!("“{name}”的 zh.json 已经完整，无需修改。")
-                },
-                color: theme::SUCCESS,
-            },
-            Err(error) => LocalizationNote {
-                text: if completed > 0 {
+                None,
+            ),
+            Err(error) => {
+                let text = if completed > 0 {
                     format!(
                         "“{name}”的汉化未完成：{error}。此前已保存 {completed} 条译文，可修正后重试。"
                     )
                 } else {
                     format!("“{name}”的汉化失败：{error}")
-                },
-                color: theme::DANGER,
-            },
-        });
+                };
+                let row_text = if completed > 0 {
+                    format!("这次未继续写入：{error}。此前已保存 {completed} 条，修正后可重试。")
+                } else {
+                    format!("这次未写入：{error}")
+                };
+                (
+                    LocalizationNote {
+                        text,
+                        color: theme::DANGER,
+                    },
+                    Some(LocalizationRowNotice {
+                        target_dir: target.i18n_dir.clone(),
+                        text: row_text,
+                        color: theme::DANGER,
+                    }),
+                )
+            }
+        };
+        self.notice = Some(notice);
+        self.row_notice = row_notice;
     }
 
     fn refresh_entries(&mut self) {
@@ -1220,6 +1262,7 @@ impl LocalizationManager {
                 sort_entries(&mut self.entries);
                 self.scanned = true;
                 self.notice = None;
+                self.row_notice = None;
             }
             Err(error) => {
                 self.notice = Some(LocalizationNote {
@@ -1245,6 +1288,7 @@ impl LocalizationManager {
         let (sender, receiver) = mpsc::channel();
         let target = entry.target.clone();
         self.notice = None;
+        self.row_notice = None;
         self.job = Some(LocalizationJob {
             target: target.clone(),
             receiver,
@@ -1467,11 +1511,19 @@ impl LocalizationManager {
                                     .job
                                     .as_ref()
                                     .filter(|job| job.target == entry.target);
+                                let row_notice = self
+                                    .row_notice
+                                    .as_ref()
+                                    .filter(|notice| notice.target_dir == entry.target.i18n_dir);
+                                let view = LocalizationCardView {
+                                    active_job,
+                                    row_notice,
+                                };
                                 localization_card(
                                     ui,
                                     index,
                                     entry,
-                                    active_job,
+                                    view,
                                     ai_ready,
                                     busy,
                                     &mut action,
@@ -1554,11 +1606,16 @@ fn empty_localization_card(ui: &mut Ui, title: &str, body: &str) {
         });
 }
 
+struct LocalizationCardView<'a> {
+    active_job: Option<&'a LocalizationJob>,
+    row_notice: Option<&'a LocalizationRowNotice>,
+}
+
 fn localization_card(
     ui: &mut Ui,
     index: usize,
     entry: &LocalizationEntry,
-    active_job: Option<&LocalizationJob>,
+    view: LocalizationCardView<'_>,
     ai_ready: bool,
     any_job: bool,
     action: &mut LocalizationAction,
@@ -1640,12 +1697,23 @@ fn localization_card(
                 Label::new(RichText::new(body).font(theme::regular(13.0)).color(body_color))
                     .wrap_mode(TextWrapMode::Wrap),
             );
+            if let Some(notice) = view.row_notice {
+                ui.add_space(8.0);
+                ui.add(
+                    Label::new(
+                        RichText::new(&notice.text)
+                            .font(theme::regular(12.5))
+                            .color(notice.color),
+                    )
+                    .wrap_mode(TextWrapMode::Wrap),
+                );
+            }
 
             if !entry.kind.is_actionable() {
                 return;
             }
             ui.add_space(10.0);
-            if let Some(job) = active_job {
+            if let Some(job) = view.active_job {
                 let fraction = if job.total == 0 {
                     0.0
                 } else {
@@ -1832,9 +1900,9 @@ fn parse_translations_response(
         if value.trim().is_empty() {
             return Err(format!("AI 返回的 id={id} 译文为空。"));
         }
-        if placeholder_tokens(&entry.text) != placeholder_tokens(value) {
+        if !placeholders_match(&entry.text, value) {
             return Err(format!(
-                "AI 返回的 id={id} 译文未完整保留占位符，已放弃写入这一批。"
+                "AI 返回的 id={id} 译文占位符与原文不一致（种类或数量不同），已放弃写入这一批。"
             ));
         }
         result.push(value.to_owned());
@@ -1921,6 +1989,15 @@ fn placeholder_tokens(text: &str) -> Vec<String> {
         index += 1;
     }
     tokens
+}
+
+/// 中文语序会改变占位符出现的位置，只要求占位符的种类和数量一致。
+fn placeholders_match(source: &str, translation: &str) -> bool {
+    let mut expected = placeholder_tokens(source);
+    let mut actual = placeholder_tokens(translation);
+    expected.sort_unstable();
+    actual.sort_unstable();
+    expected == actual
 }
 
 fn batch_chunks(leaves: &[StringLeaf]) -> Vec<&[StringLeaf]> {
@@ -2367,6 +2444,27 @@ mod tests {
             ["{{name}}", "{0}", "%s", "%1$s"]
         );
         assert!(placeholder_tokens("No placeholders here").is_empty());
+    }
+
+    #[test]
+    fn placeholders_may_reorder_but_must_keep_same_tokens_and_counts() {
+        let source = "{0} day(s) until {1} is finished being upgraded";
+        let translated = "距离 {1} 升级完成还有 {0} 天";
+        assert!(placeholders_match(source, translated));
+
+        assert!(placeholders_match(
+            "{{count}} of {{count}}",
+            "{{count}} 个，共 {{count}} 个"
+        ));
+        assert!(!placeholders_match(
+            "{{count}} of {{count}}",
+            "共 {{count}} 个"
+        ));
+        assert!(!placeholders_match("Hello {{name}}", "你好 name"));
+        assert!(!placeholders_match(
+            "Hello {{name}}",
+            "你好 {{name}} {{name}}"
+        ));
     }
 
     #[test]
@@ -2966,5 +3064,36 @@ mod tests {
                 .any(|text| text.contains("尚未配置 AI 翻译接口"))
         );
         assert!(texts.iter().any(|text| text == "前往设置"));
+    }
+
+    #[test]
+    fn failed_job_shows_error_on_the_target_card() {
+        let temp = TempDir::new("localization-row-error");
+        let root = temp.0.join("LMManager");
+        write_demo_library(&root);
+        let mut mods = ModManager::from_root(root);
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut manager = LocalizationManager::default();
+        manager.scan(&mut mods);
+        let target = manager.entries[0].target.clone();
+        let (_sender, receiver) = mpsc::channel();
+        manager.job = Some(LocalizationJob {
+            target,
+            receiver,
+            cancel: Arc::new(AtomicBool::new(false)),
+            completed: 0,
+            total: 2,
+            cancel_requested: false,
+        });
+        manager.finish_job(Err("模拟接口错误".to_owned()));
+
+        let texts = run_localization_frame(&ctx, &mut manager, None, &mut mods, Vec::new(), 0.0);
+        assert!(texts.iter().any(|text| text == "这次未写入：模拟接口错误"));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("的汉化失败：模拟接口错误"))
+        );
     }
 }

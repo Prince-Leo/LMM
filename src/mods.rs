@@ -1159,7 +1159,7 @@ fn game_process_running() -> bool {
     false
 }
 
-fn open_in_file_manager(folder: &Path) -> Result<(), String> {
+pub(crate) fn open_in_file_manager(folder: &Path) -> Result<(), String> {
     #[cfg(windows)]
     let mut command = Command::new("explorer.exe");
     #[cfg(target_os = "macos")]
@@ -1311,6 +1311,8 @@ enum ModAction {
     Disable(u64),
     Remove(u64),
     OpenFolder(u64),
+    OpenLibrary,
+    OpenGameMods,
 }
 
 impl ModManager {
@@ -1424,7 +1426,7 @@ impl ModManager {
                         let Some(library) = self.library.as_ref() else {
                             return;
                         };
-                        library_overview(ui, library, &game_mods, compact);
+                        library_overview(ui, library, &game_mods, compact, &mut action);
                         if let Some(error) = &self.candidate_error {
                             ui.add_space(8.0);
                             status_line(ui, error, theme::DANGER);
@@ -1517,23 +1519,34 @@ impl ModManager {
                     .library
                     .as_ref()
                     .and_then(|library| package_library_directory(library, id));
-                match folder {
-                    Some(folder) if folder.is_dir() => {
-                        if let Err(error) = open_in_file_manager(&folder) {
-                            self.notice = Some((error, theme::DANGER));
-                        }
-                    }
-                    _ => {
-                        self.notice = Some((
-                            "没有找到这个模组在模组库中的文件夹，可能已被手动移动或删除。"
-                                .to_owned(),
-                            theme::DANGER,
-                        ));
-                    }
-                }
+                self.open_folder_or_notice(
+                    folder,
+                    "没有找到这个模组在模组库中的文件夹，可能已被手动移动或删除。",
+                );
+            }
+            ModAction::OpenLibrary => {
+                let folder = self
+                    .library
+                    .as_ref()
+                    .map(|library| library.library_dir.clone());
+                self.open_folder_or_notice(folder, "模组库文件夹尚未创建。");
+            }
+            ModAction::OpenGameMods => {
+                self.open_folder_or_notice(Some(game_dir.join("Mods")), "游戏 Mods 文件夹不存在。");
             }
         }
         self.refresh_candidates();
+    }
+
+    fn open_folder_or_notice(&mut self, folder: Option<PathBuf>, missing_message: &str) {
+        match folder {
+            Some(folder) if folder.is_dir() => {
+                if let Err(error) = open_in_file_manager(&folder) {
+                    self.notice = Some((error, theme::DANGER));
+                }
+            }
+            _ => self.notice = Some((missing_message.to_owned(), theme::DANGER)),
+        }
     }
 
     fn import_paths(&mut self, paths: &[PathBuf], all: bool) {
@@ -1631,7 +1644,13 @@ fn error_card(ui: &mut Ui, error: &str, compact: bool) {
     });
 }
 
-fn library_overview(ui: &mut Ui, library: &ModLibrary, game_mods: &Path, compact: bool) {
+fn library_overview(
+    ui: &mut Ui,
+    library: &ModLibrary,
+    game_mods: &Path,
+    compact: bool,
+    action: &mut ModAction,
+) {
     settings_card_frame(compact).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -1658,9 +1677,23 @@ fn library_overview(ui: &mut Ui, library: &ModLibrary, game_mods: &Path, compact
             });
         });
         ui.add_space(10.0);
-        path_line(ui, "模组库", &library.library_dir);
+        path_line(
+            ui,
+            "模组库",
+            &library.library_dir,
+            Id::unique("mods_open_library_folder"),
+            ModAction::OpenLibrary,
+            action,
+        );
         ui.add_space(2.0);
-        path_line(ui, "游戏 Mods", game_mods);
+        path_line(
+            ui,
+            "游戏 Mods",
+            game_mods,
+            Id::unique("mods_open_game_mods_folder"),
+            ModAction::OpenGameMods,
+            action,
+        );
         ui.add_space(8.0);
         ui.add(
             Label::new(
@@ -1675,15 +1708,79 @@ fn library_overview(ui: &mut Ui, library: &ModLibrary, game_mods: &Path, compact
     });
 }
 
-fn path_line(ui: &mut Ui, label: &str, path: &Path) {
-    ui.add(
-        Label::new(
-            RichText::new(format!("{label}：{}", path.display()))
-                .font(theme::regular(12.5))
-                .color(theme::TEXT_SECONDARY),
-        )
-        .wrap_mode(TextWrapMode::Wrap),
+fn path_line(
+    ui: &mut Ui,
+    label: &str,
+    path: &Path,
+    button_id: Id,
+    open_action: ModAction,
+    action: &mut ModAction,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let available = path.is_dir();
+        let tooltip = if available {
+            format!("打开{label}文件夹")
+        } else {
+            format!("{label}文件夹不存在")
+        };
+        if folder_shortcut_button(ui, button_id, available, &tooltip) {
+            *action = open_action;
+        }
+        ui.add(
+            Label::new(
+                RichText::new(format!("{label}：{}", path.display()))
+                    .font(theme::regular(12.5))
+                    .color(theme::TEXT_SECONDARY),
+            )
+            .wrap_mode(TextWrapMode::Wrap),
+        );
+    });
+}
+
+pub(crate) fn folder_shortcut_button(ui: &mut Ui, id: Id, enabled: bool, tooltip: &str) -> bool {
+    let (rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+    let response = ui.interact(
+        rect,
+        id,
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
     );
+    let hover = if enabled {
+        ui.ctx().animate_bool_with_time(
+            response.id.with("folder_shortcut"),
+            response.hovered(),
+            0.10,
+        )
+    } else {
+        0.0
+    };
+    let background = if enabled {
+        theme::mix(
+            Color32::from_rgb(243, 241, 253),
+            Color32::from_rgb(228, 223, 249),
+            hover,
+        )
+    } else {
+        Color32::from_rgb(243, 244, 248)
+    };
+    let color = if enabled {
+        theme::ACCENT
+    } else {
+        Color32::from_rgb(168, 174, 188)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(8), background);
+    icons::paint_folder_icon(painter, rect.center(), color);
+    let response = if enabled {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    response.on_hover_text(tooltip).clicked()
 }
 
 fn package_cover_mod_id(package: &ModPackage) -> Option<u64> {
@@ -2612,6 +2709,14 @@ mod tests {
         assert!(ctx.read_response(Id::unique(("mods_toggle", 1))).is_some());
         assert!(
             ctx.read_response(Id::unique(("mods_open_folder", 1)))
+                .is_some()
+        );
+        assert!(
+            ctx.read_response(Id::unique("mods_open_library_folder"))
+                .is_some()
+        );
+        assert!(
+            ctx.read_response(Id::unique("mods_open_game_mods_folder"))
                 .is_some()
         );
         assert!(ctx.read_response(Id::unique(("mods_remove", 1))).is_some());

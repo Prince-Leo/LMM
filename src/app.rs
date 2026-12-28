@@ -16,7 +16,7 @@ use crate::{
     config,
     downloads::DownloadManager,
     installer::{self, InstallerEvent, InstallerOutcome, InstallerProgress},
-    mods::ModManager,
+    mods::{self, ModManager},
     nxm, stardew, theme,
 };
 
@@ -25,6 +25,7 @@ const SAVE_BUTTON_ID: &str = "settings_save_button";
 const REDETECT_BUTTON_ID: &str = "settings_redetect_button";
 const SMAPI_INSTALL_BUTTON_ID: &str = "settings_smapi_install_button";
 const MANAGE_GO_SETTINGS_BUTTON_ID: &str = "manage_go_settings_button";
+const SETTINGS_OPEN_GAME_FOLDER_ID: &str = "settings_open_game_folder";
 
 const SIDEBAR_GUTTER: f32 = 24.0;
 const BRAND_LOGO_SIZE: f32 = 44.0;
@@ -157,6 +158,7 @@ enum SettingsNotice {
     RestoredAuto,
     ClearedMissing,
     SaveFailed(String),
+    OpenFailed(String),
 }
 
 impl SettingsNotice {
@@ -188,6 +190,7 @@ impl SettingsNotice {
                 theme::WARNING,
             ),
             Self::SaveFailed(error) => (format!("保存失败：{error}"), theme::DANGER),
+            Self::OpenFailed(error) => (format!("无法打开文件夹：{error}"), theme::DANGER),
         }
     }
 }
@@ -197,6 +200,7 @@ enum SettingsAction {
     None,
     Save,
     Redetect,
+    OpenFolder,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1150,6 +1154,11 @@ impl LmmApp {
         );
         let mut action = SettingsAction::None;
         let mut smapi_action = SmapiAction::None;
+        let open_game_folder = self
+            .applied_path
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|path| path.is_dir());
 
         let _ = ui.scope_builder(
             egui::UiBuilder::new()
@@ -1240,32 +1249,51 @@ impl LmmApp {
                                 ))
                                 .corner_radius(CornerRadius::same(12))
                                 .inner_margin(Margin::symmetric(14, 11));
-                            input_frame.show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                let response = ui.add(
-                                    TextEdit::singleline(&mut self.path_input)
-                                        .id(input_id)
-                                        .frame(Frame::NONE)
-                                        .font(theme::regular(15.0))
-                                        .text_color(theme::TEXT_PRIMARY)
-                                        .hint_text(
-                                            RichText::new("输入星露谷游戏根目录")
-                                                .font(theme::regular(15.0))
-                                                .color(theme::TEXT_MUTED),
-                                        )
-                                        .margin(Margin::ZERO)
-                                        .desired_width(f32::INFINITY)
-                                        .align(Align2::LEFT_CENTER)
-                                        .char_limit(2048),
-                                );
-                                if response.changed() {
-                                    self.notice = None;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let folder_enabled = open_game_folder.is_some();
+                                let folder_tip = if folder_enabled {
+                                    "打开星露谷游戏文件夹"
+                                } else {
+                                    "尚未设置有效的星露谷路径"
+                                };
+                                if mods::folder_shortcut_button(
+                                    ui,
+                                    Id::unique(SETTINGS_OPEN_GAME_FOLDER_ID),
+                                    folder_enabled,
+                                    folder_tip,
+                                ) {
+                                    action = SettingsAction::OpenFolder;
                                 }
-                                let enter_pressed = ui.input(|input| input.key_pressed(Key::Enter));
-                                if enter_pressed && (response.has_focus() || response.lost_focus())
-                                {
-                                    action = SettingsAction::Save;
-                                }
+                                input_frame.show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    let response = ui.add(
+                                        TextEdit::singleline(&mut self.path_input)
+                                            .id(input_id)
+                                            .frame(Frame::NONE)
+                                            .font(theme::regular(15.0))
+                                            .text_color(theme::TEXT_PRIMARY)
+                                            .hint_text(
+                                                RichText::new("输入星露谷游戏根目录")
+                                                    .font(theme::regular(15.0))
+                                                    .color(theme::TEXT_MUTED),
+                                            )
+                                            .margin(Margin::ZERO)
+                                            .desired_width(f32::INFINITY)
+                                            .align(Align2::LEFT_CENTER)
+                                            .char_limit(2048),
+                                    );
+                                    if response.changed() {
+                                        self.notice = None;
+                                    }
+                                    let enter_pressed =
+                                        ui.input(|input| input.key_pressed(Key::Enter));
+                                    if enter_pressed
+                                        && (response.has_focus() || response.lost_focus())
+                                    {
+                                        action = SettingsAction::Save;
+                                    }
+                                });
                             });
 
                             ui.add_space(9.0);
@@ -1359,6 +1387,18 @@ impl LmmApp {
         match action {
             SettingsAction::Save => self.save_path(),
             SettingsAction::Redetect => self.redetect_path(),
+            SettingsAction::OpenFolder => match open_game_folder {
+                Some(folder) => {
+                    if let Err(error) = mods::open_in_file_manager(&folder) {
+                        self.notice = Some(SettingsNotice::OpenFailed(error));
+                    }
+                }
+                None => {
+                    self.notice = Some(SettingsNotice::OpenFailed(
+                        "尚未设置有效的星露谷路径。".to_owned(),
+                    ));
+                }
+            },
             SettingsAction::None => {}
         }
         match smapi_action {
@@ -2224,6 +2264,10 @@ mod tests {
         assert!(ctx.read_response(Id::unique(PATH_INPUT_ID)).is_some());
         assert!(ctx.read_response(Id::unique(SAVE_BUTTON_ID)).is_some());
         assert!(ctx.read_response(Id::unique(REDETECT_BUTTON_ID)).is_some());
+        assert!(
+            ctx.read_response(Id::unique(SETTINGS_OPEN_GAME_FOLDER_ID))
+                .is_some()
+        );
         assert!(
             ctx.read_response(Id::unique(SMAPI_INSTALL_BUTTON_ID))
                 .is_some()

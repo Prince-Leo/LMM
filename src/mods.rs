@@ -17,7 +17,7 @@ use eframe::egui::{
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    app::{ButtonKind, action_button, pill_badge, settings_card_frame},
+    app::{pill_badge, settings_card_frame},
     browse::{CoverState, cover_uv, fetch_nexus_mod_cover, small_button},
     config, icons, theme,
 };
@@ -424,7 +424,7 @@ impl ModLibrary {
 
     fn enable_package(&mut self, id: u64, game_dir: &Path) -> Result<(), String> {
         if !game_dir.is_dir() {
-            return Err("星露谷游戏目录不存在，无法启用模组。".to_owned());
+            return Err("星露谷游戏目录不存在，无法打开模组开关。".to_owned());
         }
         let index = self
             .store
@@ -433,7 +433,7 @@ impl ModLibrary {
             .position(|package| package.id == id)
             .ok_or_else(|| "没有找到这个模组包。".to_owned())?;
         if self.store.packages[index].enabled {
-            return Err("这个模组包已经启用。".to_owned());
+            return Err("这个模组的开关已经打开。".to_owned());
         }
         let mods_dir = game_dir.join("Mods");
         fs::create_dir_all(&mods_dir)
@@ -481,7 +481,7 @@ impl ModLibrary {
                         continue;
                     }
                     return Err(format!(
-                        "游戏 Mods 中已存在“{link_name}”。为避免覆盖现有内容，已取消启用；请先导入或重命名该文件夹。"
+                        "游戏 Mods 中已存在“{link_name}”。为避免覆盖现有内容，已取消打开开关；请先导入或重命名该文件夹。"
                     ));
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -515,7 +515,7 @@ impl ModLibrary {
             for link in created.iter().rev() {
                 let _ = remove_directory_link(link);
             }
-            return Err(format!("保存启用状态失败，已撤销本次部署：{error}"));
+            return Err(format!("保存模组开关状态失败，已撤销本次部署：{error}"));
         }
         self.store = new_store;
         Ok(())
@@ -529,7 +529,7 @@ impl ModLibrary {
             .position(|package| package.id == id)
             .ok_or_else(|| "没有找到这个模组包。".to_owned())?;
         if !self.store.packages[index].enabled {
-            return Err("这个模组包还没有启用。".to_owned());
+            return Err("这个模组的开关还没有打开。".to_owned());
         }
         let package = self.store.packages[index].clone();
         let mods_dir = package
@@ -549,7 +549,7 @@ impl ModLibrary {
                 Ok(_) => {
                     if !is_directory_link(&target) || !paths_same(&target, &source) {
                         return Err(format!(
-                            "游戏 Mods 中的“{link_name}”不是 LMM 指向这个模组的目录联接，已取消停用。"
+                            "游戏 Mods 中的“{link_name}”不是 LMM 指向这个模组的目录联接，已取消关闭开关。"
                         ));
                     }
                     removals.push((target, source));
@@ -588,10 +588,12 @@ impl ModLibrary {
                 }
             }
             if rollback_failed {
-                return Err(format!("保存停用状态失败，且部分目录联接未能恢复：{error}"));
+                return Err(format!(
+                    "保存模组开关状态失败，且部分目录联接未能恢复：{error}"
+                ));
             }
             return Err(format!(
-                "保存停用状态失败，已恢复本次解除的目录联接：{error}"
+                "保存模组开关状态失败，已恢复本次解除的目录联接：{error}"
             ));
         }
         self.store = new_store;
@@ -606,7 +608,7 @@ impl ModLibrary {
             .position(|package| package.id == id)
             .ok_or_else(|| "没有找到这个模组包。".to_owned())?;
         if self.store.packages[index].enabled {
-            return Err("请先停用这个模组，再从模组库移除。".to_owned());
+            return Err("请先关闭这个模组的开关，再从模组库移除。".to_owned());
         }
         let package = self.store.packages[index].clone();
         let library_path = self.library_dir.join(package.id.to_string());
@@ -1463,15 +1465,14 @@ impl ModManager {
             ModAction::Enable(id) => {
                 if game_process_running() {
                     self.notice = Some((
-                        "检测到星露谷或 SMAPI 正在运行。请先关闭游戏，再启用或停用模组。"
-                            .to_owned(),
+                        "检测到星露谷或 SMAPI 正在运行。请先关闭游戏，再切换模组开关。".to_owned(),
                         theme::WARNING,
                     ));
                 } else if let Some(library) = self.library.as_mut() {
                     match library.enable_package(id, game_dir) {
                         Ok(()) => {
                             self.notice = Some((
-                                "已启用模组。游戏 Mods 中只创建目录联接，文件和配置仍保存在模组库。"
+                                "模组已开启。游戏 Mods 中只创建目录联接，文件和配置仍保存在模组库。"
                                     .to_owned(),
                                 theme::SUCCESS,
                             ));
@@ -1483,15 +1484,14 @@ impl ModManager {
             ModAction::Disable(id) => {
                 if game_process_running() {
                     self.notice = Some((
-                        "检测到星露谷或 SMAPI 正在运行。请先关闭游戏，再启用或停用模组。"
-                            .to_owned(),
+                        "检测到星露谷或 SMAPI 正在运行。请先关闭游戏，再切换模组开关。".to_owned(),
                         theme::WARNING,
                     ));
                 } else if let Some(library) = self.library.as_mut() {
                     match library.disable_package(id, game_dir) {
                         Ok(()) => {
                             self.notice = Some((
-                                "已停用。模组程序和配置仍完整保留在模组库中。".to_owned(),
+                                "模组已关闭。模组程序和配置仍完整保留在模组库中。".to_owned(),
                                 theme::SUCCESS,
                             ));
                         }
@@ -1641,20 +1641,10 @@ fn library_overview(ui: &mut Ui, library: &ModLibrary, game_mods: &Path, compact
                         .font(theme::bold(18.0))
                         .color(theme::TEXT_PRIMARY),
                 );
-                let enabled = library
-                    .store
-                    .packages
-                    .iter()
-                    .filter(|package| package.enabled)
-                    .count();
                 ui.label(
-                    RichText::new(format!(
-                        "共 {} 个模组包 · 已启用 {} 个",
-                        library.store.packages.len(),
-                        enabled
-                    ))
-                    .font(theme::regular(12.5))
-                    .color(theme::TEXT_SECONDARY),
+                    RichText::new(format!("共 {} 个模组包", library.store.packages.len()))
+                        .font(theme::regular(12.5))
+                        .color(theme::TEXT_SECONDARY),
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1675,7 +1665,7 @@ fn library_overview(ui: &mut Ui, library: &ModLibrary, game_mods: &Path, compact
         ui.add(
             Label::new(
                 RichText::new(
-                    "启用会在游戏 Mods 中创建目录联接；停用只移除 LMM 创建的联接，模组文件和 config.json 都保留在模组库。启用或停用前请先关闭游戏。",
+                    "打开开关会在游戏 Mods 中创建目录联接；关闭开关只移除 LMM 创建的联接，模组文件和 config.json 都保留在模组库。切换开关前请先关闭游戏。",
                 )
                 .font(theme::regular(12.5))
                 .color(theme::TEXT_SECONDARY),
@@ -1753,7 +1743,7 @@ fn library_section(
             ui.add(
                 Label::new(
                     RichText::new(
-                        "在下方导入下载文件夹中的模组压缩包，再点击“启用”部署到游戏。下载页下载的文件会先留在 Downloads，不会自动安装。",
+                        "在下方导入下载文件夹中的模组压缩包，再打开卡片上的开关即可部署到游戏。下载页下载的文件会先留在 Downloads，不会自动安装。",
                     )
                     .font(theme::regular(13.0))
                     .color(theme::TEXT_SECONDARY),
@@ -1799,7 +1789,7 @@ fn mods_grid_card_width(width: f32, columns: usize) -> f32 {
 fn mods_grid_card_height(card_width: f32) -> f32 {
     let inner_width = (card_width - 20.0).max(100.0);
     let cover_height = (inner_width / MOD_COVER_ASPECT).round();
-    20.0 + cover_height + 10.0 + 42.0 + 2.0 + 18.0 + 2.0 + 18.0 + 10.0 + 42.0
+    20.0 + cover_height + 10.0 + 42.0 + 2.0 + 18.0 + 2.0 + 18.0 + 10.0 + 28.0
 }
 
 fn package_grid_card(
@@ -1918,42 +1908,22 @@ fn package_grid_card(
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if package.enabled {
-                    pill_badge(
-                        ui,
-                        "已启用",
-                        theme::SUCCESS,
-                        Color32::from_rgb(232, 247, 241),
-                        Color32::from_rgb(34, 166, 123),
-                    );
-                } else {
-                    pill_badge(
-                        ui,
-                        "未启用",
-                        theme::TEXT_SECONDARY,
-                        Color32::from_rgb(238, 241, 247),
-                        theme::TEXT_MUTED,
-                    );
-                }
+                ui.label(
+                    RichText::new("模组开关")
+                        .font(theme::regular(12.5))
+                        .color(theme::TEXT_SECONDARY),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if package.enabled {
-                        if action_button(
-                            ui,
-                            Id::unique(("mods_disable", package.id)),
-                            "停用",
-                            ButtonKind::Secondary,
-                            true,
-                        ) {
-                            *action = ModAction::Disable(package.id);
-                        }
-                    } else if action_button(
-                        ui,
-                        Id::unique(("mods_enable", package.id)),
-                        "启用",
-                        ButtonKind::Primary,
-                        true,
-                    ) {
-                        *action = ModAction::Enable(package.id);
+                    let response = ui.add(PillSwitch::new(
+                        package.enabled,
+                        Id::unique(("mods_toggle", package.id)),
+                    ));
+                    if response.clicked() {
+                        *action = if package.enabled {
+                            ModAction::Disable(package.id)
+                        } else {
+                            ModAction::Enable(package.id)
+                        };
                     }
                 });
             });
@@ -2128,6 +2098,46 @@ impl egui::Widget for ModIconButton {
     }
 }
 
+struct PillSwitch {
+    on: bool,
+    id: Id,
+}
+
+impl PillSwitch {
+    fn new(on: bool, id: Id) -> Self {
+        Self { on, id }
+    }
+}
+
+impl egui::Widget for PillSwitch {
+    fn ui(self, ui: &mut Ui) -> egui::Response {
+        let (rect, _) = ui.allocate_exact_size(vec2(52.0, 28.0), Sense::hover());
+        let response = ui.interact(rect, self.id, Sense::click());
+        let progress = ui
+            .ctx()
+            .animate_bool_with_time(response.id.with("pill"), self.on, 0.12);
+        let track = theme::mix(Color32::from_rgb(203, 207, 220), theme::ACCENT, progress);
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(14), track);
+        let knob_x = rect.left() + 14.0 + (rect.width() - 28.0) * progress;
+        let knob_center = pos2(knob_x, rect.center().y);
+        painter.circle_filled(
+            knob_center + vec2(0.0, 1.0),
+            10.0,
+            Color32::from_rgba_unmultiplied(24, 26, 48, 36),
+        );
+        painter.circle_filled(knob_center, 10.0, Color32::WHITE);
+        let tooltip = if self.on {
+            "点击关闭模组"
+        } else {
+            "点击打开模组"
+        };
+        response
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(tooltip)
+    }
+}
+
 fn candidates_section(
     ui: &mut Ui,
     candidates: &[PendingArchive],
@@ -2170,7 +2180,7 @@ fn candidates_section(
         ui.add(
             Label::new(
                 RichText::new(
-                    "导入只会把压缩包解压到模组库，不会修改游戏 Mods。导入后还需要点击“启用”。",
+                    "导入只会把压缩包解压到模组库，不会修改游戏 Mods。导入后打开卡片上的开关即可。",
                 )
                 .font(theme::regular(12.5))
                 .color(theme::TEXT_SECONDARY),
@@ -2493,7 +2503,7 @@ mod tests {
         let error = library
             .remove_package(1)
             .expect_err("enabled package cannot be removed");
-        assert!(error.contains("先停用"));
+        assert!(error.contains("先关闭"));
         library.disable_package(1, &game).expect("disable package");
         library.remove_package(1).expect("remove package");
         assert!(!manager.join("Mods").join("1").exists());
@@ -2583,8 +2593,7 @@ mod tests {
             "模组库",
             "配置保留",
             "Demo Mod",
-            "未启用",
-            "启用",
+            "模组开关",
             "暂无封面",
             "待导入的下载",
             "Second Mod-2.zip",
@@ -2597,7 +2606,10 @@ mod tests {
                 "missing text {expected:?} in {texts:#?}"
             );
         }
-        assert!(ctx.read_response(Id::unique(("mods_enable", 1))).is_some());
+        assert!(!texts.iter().any(|text| {
+            text.contains("已启用") || text.contains("未启用") || text.contains("停用")
+        }));
+        assert!(ctx.read_response(Id::unique(("mods_toggle", 1))).is_some());
         assert!(
             ctx.read_response(Id::unique(("mods_open_folder", 1)))
                 .is_some()

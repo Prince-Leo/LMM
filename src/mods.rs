@@ -2,8 +2,8 @@ use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher},
     fs::{self, File},
     hash::{Hash, Hasher},
-    io::{self, Read},
-    path::{Path, PathBuf},
+    io::{self, Read, Write},
+    path::{Component, Path, PathBuf},
     process::Command,
     sync::mpsc::{self, Receiver, TryRecvError},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -29,6 +29,11 @@ const LIBRARY_DIR_NAME: &str = "Mods";
 const MANIFEST_FILE: &str = "manifest.json";
 const MAX_ARCHIVE_ENTRIES: usize = 50_000;
 const MAX_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_BACKUP_ENTRIES: usize = 200_000;
+const MAX_BACKUP_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const BACKUP_FORMAT: &str = "lmm-mod-library-backup";
+const BACKUP_VERSION: u32 = 1;
+const BACKUP_MANIFEST_FILE: &str = "lmm-library-backup.json";
 const MOD_COVER_CACHE_CAPACITY: usize = 48;
 const MOD_COVER_MAX_ACTIVE: usize = 4;
 const MOD_GRID_GAP: f32 = 16.0;
@@ -111,6 +116,62 @@ impl ModStore {
         }
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupPackage {
+    id: u64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    author: String,
+    #[serde(default)]
+    source_archive: String,
+    #[serde(default)]
+    components: Vec<ModComponent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BackupManifest {
+    format: String,
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    exported_at_unix: u64,
+    #[serde(default)]
+    packages: Vec<BackupPackage>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BackupExportReport {
+    pub(crate) package_count: usize,
+    pub(crate) file_count: usize,
+    pub(crate) bytes: u64,
+    pub(crate) path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BackupConflict {
+    pub(crate) name: String,
+    pub(crate) reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BackupImportReport {
+    pub(crate) total: usize,
+    pub(crate) imported: usize,
+    pub(crate) skipped: usize,
+    pub(crate) conflicts: Vec<BackupConflict>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BackupPackageOption {
+    pub(crate) id: u64,
+    pub(crate) name: String,
+    pub(crate) version: String,
+    pub(crate) author: String,
 }
 
 #[derive(Debug, Clone)]
@@ -824,14 +885,584 @@ fn next_nonce() -> String {
     format!("{}-{nanos}", std::process::id())
 }
 
-fn extract_mod_archive(archive_path: &Path, destination: &Path) -> Result<(), String> {
-    let file =
-        File::open(archive_path).map_err(|error| format!("无法读取下载的模组包：{error}"))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|error| format!("模组包不是有效的 zip 文件：{error}"))?;
-    if archive.len() > MAX_ARCHIVE_ENTRIES {
+struct BackupExportStats {
+    package_count: usize,
+    file_count: usize,
+    bytes: u64,
+    entry_count: usize,
+}
+
+struct BackupExportEntry {
+    path: PathBuf,
+    relative: PathBuf,
+    is_dir: bool,
+}
+
+fn collect_backup_entries(
+    root: &Path,
+    relative: &Path,
+    entries: &mut Vec<BackupExportEntry>,
+) -> Result<(), String> {
+    let directory = if relative.as_os_str().is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(relative)
+    };
+    let entries_iter = fs::read_dir(&directory)
+        .map_err(|error| format!("无法读取模组库目录 {}：{error}", directory.display()))?;
+    let mut children = entries_iter
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("无法读取模组库目录 {}：{error}", directory.display()))?;
+    children.sort_by(|left, right| {
+        left.file_name()
+            .to_string_lossy()
+            .to_lowercase()
+            .cmp(&right.file_name().to_string_lossy().to_lowercase())
+            .then_with(|| left.file_name().cmp(&right.file_name()))
+    });
+    for entry in children {
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("无法检查模组库文件 {}：{error}", entry.path().display()))?;
+        let child_relative = relative.join(entry.file_name());
+        if file_type.is_dir() {
+            entries.push(BackupExportEntry {
+                path: entry.path(),
+                relative: child_relative.clone(),
+                is_dir: true,
+            });
+            collect_backup_entries(root, &child_relative, entries)?;
+        } else if file_type.is_file() {
+            entries.push(BackupExportEntry {
+                path: entry.path(),
+                relative: child_relative,
+                is_dir: false,
+            });
+        } else {
+            return Err(format!(
+                "模组库目录 {} 中包含符号链接或特殊文件，无法备份。",
+                entry.path().display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn backup_archive_entry_name(base: &str, relative: &Path, is_dir: bool) -> String {
+    let mut name = base.to_owned();
+    for component in relative.components() {
+        if let Component::Normal(part) = component {
+            name.push('/');
+            name.push_str(&part.to_string_lossy());
+        }
+    }
+    if is_dir {
+        name.push('/');
+    }
+    name
+}
+
+fn backup_package_from(package: &ModPackage) -> BackupPackage {
+    BackupPackage {
+        id: package.id,
+        name: package.name.clone(),
+        version: package.version.clone(),
+        author: package.author.clone(),
+        source_archive: package.source_archive.clone(),
+        components: package.components.clone(),
+    }
+}
+
+fn write_library_backup(
+    library: &ModLibrary,
+    destination: &Path,
+    selected_ids: Option<&HashSet<u64>>,
+) -> Result<BackupExportStats, String> {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .map_err(|error| format!("无法创建备份压缩包：{error}"))?;
+    let mut writer = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let mut stats = BackupExportStats {
+        package_count: 0,
+        file_count: 0,
+        bytes: 0,
+        entry_count: 1,
+    };
+    if stats.entry_count > MAX_BACKUP_ENTRIES {
+        return Err("导出内容超过模组库备份大小限制。".to_owned());
+    }
+    let mut packages: Vec<&ModPackage> = library
+        .store
+        .packages
+        .iter()
+        .filter(|package| selected_ids.is_none_or(|ids| ids.contains(&package.id)))
+        .collect();
+    packages.sort_by_key(|package| package.id);
+    if packages.is_empty() {
+        return Err("没有选择要导出的模组。".to_owned());
+    }
+    let manifest = BackupManifest {
+        format: BACKUP_FORMAT.to_owned(),
+        version: BACKUP_VERSION,
+        exported_at_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs()),
+        packages: packages
+            .iter()
+            .map(|package| backup_package_from(package))
+            .collect(),
+    };
+    let manifest_data = serde_json::to_vec_pretty(&manifest)
+        .map_err(|error| format!("无法生成备份元数据：{error}"))?;
+    writer
+        .start_file(BACKUP_MANIFEST_FILE, options)
+        .map_err(|error| format!("无法写入备份元数据：{error}"))?;
+    writer
+        .write_all(&manifest_data)
+        .map_err(|error| format!("无法写入备份元数据：{error}"))?;
+    writer
+        .write_all(b"\n")
+        .map_err(|error| format!("无法写入备份元数据：{error}"))?;
+
+    for package in packages {
+        let package_dir = library.library_dir.join(package.id.to_string());
+        if !package_dir.is_dir() {
+            return Err(format!(
+                "模组库中缺少“{}”的目录：{}",
+                package.name,
+                package_dir.display()
+            ));
+        }
+        let root_name = format!("Mods/{}", package.id);
+        stats.entry_count += 1;
+        if stats.entry_count > MAX_BACKUP_ENTRIES {
+            return Err("导出内容超过模组库备份大小限制。".to_owned());
+        }
+        writer
+            .add_directory(format!("{root_name}/"), options)
+            .map_err(|error| format!("无法写入备份目录（{}）：{error}", package.name))?;
+
+        let mut entries = Vec::new();
+        collect_backup_entries(&package_dir, Path::new(""), &mut entries)?;
+        for entry in entries {
+            stats.entry_count += 1;
+            if stats.entry_count > MAX_BACKUP_ENTRIES {
+                return Err("导出内容超过模组库备份大小限制。".to_owned());
+            }
+            let archive_name = backup_archive_entry_name(&root_name, &entry.relative, entry.is_dir);
+            if entry.is_dir {
+                writer
+                    .add_directory(archive_name, options)
+                    .map_err(|error| format!("无法写入备份目录：{error}"))?;
+                continue;
+            }
+            let file = File::open(&entry.path)
+                .map_err(|error| format!("无法读取 {}：{error}", entry.path.display()))?;
+            writer.start_file(archive_name, options).map_err(|error| {
+                format!("无法写入备份文件（{}）：{error}", entry.path.display())
+            })?;
+            let written = io::copy(&mut &file, &mut writer).map_err(|error| {
+                format!("写入备份文件失败（{}）：{error}", entry.path.display())
+            })?;
+            stats.file_count += 1;
+            stats.bytes = stats.bytes.saturating_add(written);
+            if stats.bytes > MAX_BACKUP_BYTES {
+                return Err(format!(
+                    "模组库超过 {} 的备份大小上限。",
+                    format_bytes(MAX_BACKUP_BYTES)
+                ));
+            }
+        }
+        stats.package_count += 1;
+    }
+    let file = writer
+        .finish()
+        .map_err(|error| format!("无法完成备份压缩包：{error}"))?;
+    file.sync_all()
+        .map_err(|error| format!("无法保存备份压缩包：{error}"))?;
+    Ok(stats)
+}
+
+#[cfg(test)]
+pub(crate) fn export_library_backup(
+    manager_root: &Path,
+    destination: &Path,
+) -> Result<BackupExportReport, String> {
+    export_library_backup_filtered(manager_root, destination, None)
+}
+
+pub(crate) fn export_library_backup_selected(
+    manager_root: &Path,
+    destination: &Path,
+    selected_ids: &HashSet<u64>,
+) -> Result<BackupExportReport, String> {
+    export_library_backup_filtered(manager_root, destination, Some(selected_ids))
+}
+
+fn export_library_backup_filtered(
+    manager_root: &Path,
+    destination: &Path,
+    selected_ids: Option<&HashSet<u64>>,
+) -> Result<BackupExportReport, String> {
+    let library = ModLibrary::load(manager_root)?;
+    if library.store.packages.is_empty() {
+        return Err("模组库为空，没有可导出的模组。".to_owned());
+    }
+    if destination.exists() {
+        return Err(format!("备份文件已经存在：{}", destination.display()));
+    }
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|error| format!("无法创建备份目录：{error}"))?;
+    let file_name = destination
+        .file_name()
+        .ok_or_else(|| "备份文件名无效。".to_owned())?
+        .to_string_lossy()
+        .into_owned();
+    let temporary = parent.join(format!(".{file_name}.tmp-{}", next_nonce()));
+    let stats = match write_library_backup(&library, &temporary, selected_ids) {
+        Ok(stats) => stats,
+        Err(error) => {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
+    };
+    if let Err(error) = fs::rename(&temporary, destination) {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!("无法完成备份压缩包：{error}"));
+    }
+    Ok(BackupExportReport {
+        package_count: stats.package_count,
+        file_count: stats.file_count,
+        bytes: stats.bytes,
+        path: destination.to_path_buf(),
+    })
+}
+
+fn sanitize_backup_relative_dir(raw: &str) -> Option<PathBuf> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Some(PathBuf::new());
+    }
+    let normalized = raw.replace('\\', "/");
+    let mut result = PathBuf::new();
+    for component in Path::new(&normalized).components() {
+        match component {
+            Component::Normal(part) => {
+                let text = part.to_string_lossy();
+                if text.contains(':') || text.contains('\0') {
+                    return None;
+                }
+                result.push(part);
+            }
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(result)
+}
+
+fn rollback_moved_backup_packages(moved: &[(PathBuf, PathBuf)]) {
+    for (source, destination) in moved.iter().rev() {
+        let _ = fs::rename(destination, source);
+    }
+}
+
+fn validate_backup_packages(
+    staging: &Path,
+    manifest: &BackupManifest,
+    archive_name: &str,
+) -> Result<Vec<BackupPackage>, String> {
+    if manifest.format != BACKUP_FORMAT {
+        return Err("不是 LMM 模组库备份压缩包：格式标识不匹配。".to_owned());
+    }
+    if manifest.version != BACKUP_VERSION {
         return Err(format!(
-            "模组包包含过多文件（{} 个），已取消导入。",
+            "不支持的 LMM 模组库备份版本：{}。",
+            manifest.version
+        ));
+    }
+    if manifest.packages.is_empty() {
+        return Err("备份压缩包中没有模组包。".to_owned());
+    }
+    let mut original_ids = HashSet::new();
+    let mut validated = Vec::new();
+    for package in &manifest.packages {
+        if package.id == 0 || !original_ids.insert(package.id) {
+            return Err(format!("备份中的模组编号无效或重复：{}。", package.id));
+        }
+        let package_dir = staging.join("Mods").join(package.id.to_string());
+        if !package_dir.is_dir() {
+            return Err(format!("备份压缩包中缺少模组目录：Mods/{}。", package.id));
+        }
+        if package.components.is_empty() {
+            return Err(format!(
+                "备份中的模组“{}”没有任何组件记录。",
+                package.name.trim()
+            ));
+        }
+        let mut component_ids = HashSet::new();
+        let mut components = Vec::new();
+        for component in &package.components {
+            let name = component.name.trim();
+            let unique_id = component.unique_id.trim();
+            if name.is_empty() || unique_id.is_empty() {
+                return Err(format!(
+                    "备份中的模组“{}”包含无效的组件记录。",
+                    package.name.trim()
+                ));
+            }
+            let normalized_id = unique_id.to_ascii_lowercase();
+            if !component_ids.insert(normalized_id) {
+                return Err(format!(
+                    "备份中的模组“{}”包含重复的 UniqueID：{}。",
+                    package.name.trim(),
+                    unique_id
+                ));
+            }
+            let relative =
+                sanitize_backup_relative_dir(&component.relative_dir).ok_or_else(|| {
+                    format!(
+                        "备份中的模组“{}”包含不安全的组件目录：{}。",
+                        package.name.trim(),
+                        component.relative_dir
+                    )
+                })?;
+            let component_dir = if relative.as_os_str().is_empty() {
+                package_dir.clone()
+            } else {
+                package_dir.join(&relative)
+            };
+            if !component_dir.is_dir() {
+                return Err(format!(
+                    "备份中的模组“{}”缺少组件目录：{}。",
+                    package.name.trim(),
+                    component.relative_dir
+                ));
+            }
+            let mut component = component.clone();
+            component.relative_dir = relative.to_string_lossy().replace('\\', "/");
+            component.name = name.to_owned();
+            component.version = component.version.trim().to_owned();
+            component.author = component.author.trim().to_owned();
+            component.unique_id = unique_id.to_owned();
+            component.link_name = None;
+            component.required_dependencies = component
+                .required_dependencies
+                .iter()
+                .map(|dependency| dependency.trim())
+                .filter(|dependency| !dependency.is_empty())
+                .map(str::to_owned)
+                .collect();
+            components.push(component);
+        }
+        let first = &components[0];
+        let name = {
+            let trimmed = package.name.trim();
+            if trimmed.is_empty() {
+                first.name.clone()
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        let source_archive = {
+            let trimmed = package.source_archive.trim();
+            if trimmed.is_empty() {
+                format!("{archive_name}#{}", package.id)
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        validated.push(BackupPackage {
+            id: package.id,
+            name,
+            version: if package.version.trim().is_empty() {
+                first.version.clone()
+            } else {
+                package.version.trim().to_owned()
+            },
+            author: if package.author.trim().is_empty() {
+                first.author.clone()
+            } else {
+                package.author.trim().to_owned()
+            },
+            source_archive,
+            components,
+        });
+    }
+    Ok(validated)
+}
+
+pub(crate) fn import_library_backup(
+    manager_root: &Path,
+    archive_path: &Path,
+) -> Result<BackupImportReport, String> {
+    let archive_path =
+        fs::canonicalize(archive_path).map_err(|error| format!("无法找到备份压缩包：{error}"))?;
+    if !archive_path.is_file() {
+        return Err("备份压缩包不是文件。".to_owned());
+    }
+    let archive_name = archive_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("backup.zip")
+        .to_owned();
+    fs::create_dir_all(manager_root).map_err(|error| format!("无法创建模组库目录：{error}"))?;
+    let staging = manager_root.join(format!(".backup-import-{}", next_nonce()));
+    let result = (|| -> Result<BackupImportReport, String> {
+        fs::create_dir_all(&staging).map_err(|error| format!("无法创建备份临时目录：{error}"))?;
+        extract_backup_archive(&archive_path, &staging)?;
+        let manifest_path = staging.join(BACKUP_MANIFEST_FILE);
+        let manifest_text = fs::read_to_string(&manifest_path)
+            .map_err(|_| "不是 LMM 模组库备份压缩包：缺少 lmm-library-backup.json。".to_owned())?;
+        let manifest: BackupManifest = serde_json::from_str(&manifest_text)
+            .map_err(|error| format!("无法解析备份元数据：{error}"))?;
+        let packages = validate_backup_packages(&staging, &manifest, &archive_name)?;
+        let mut library = ModLibrary::load(manager_root)?;
+        let mut existing_ids: HashSet<String> = library
+            .store
+            .packages
+            .iter()
+            .flat_map(|package| package.components.iter())
+            .map(|component| component.unique_id.to_ascii_lowercase())
+            .collect();
+        let mut accepted = Vec::new();
+        let mut conflicts = Vec::new();
+        for package in packages {
+            let conflicting_ids: Vec<String> = package
+                .components
+                .iter()
+                .filter(|component| {
+                    existing_ids.contains(&component.unique_id.to_ascii_lowercase())
+                })
+                .map(|component| component.unique_id.clone())
+                .collect();
+            if !conflicting_ids.is_empty() {
+                conflicts.push(BackupConflict {
+                    name: package.name.clone(),
+                    reason: format!("UniqueID 已存在：{}", conflicting_ids.join("、")),
+                });
+                continue;
+            }
+            for component in &package.components {
+                existing_ids.insert(component.unique_id.to_ascii_lowercase());
+            }
+            accepted.push(package);
+        }
+        let total = manifest.packages.len();
+        let skipped = conflicts.len();
+        if accepted.is_empty() {
+            return Ok(BackupImportReport {
+                total,
+                imported: 0,
+                skipped,
+                conflicts,
+            });
+        }
+
+        fs::create_dir_all(&library.library_dir)
+            .map_err(|error| format!("无法创建模组库目录：{error}"))?;
+        let mut next_id = library.store.next_id.max(1);
+        let mut moved = Vec::new();
+        let mut restored = Vec::new();
+        for package in accepted {
+            while library.library_dir.join(next_id.to_string()).exists()
+                || library
+                    .store
+                    .packages
+                    .iter()
+                    .any(|existing| existing.id == next_id)
+            {
+                next_id = next_id.saturating_add(1);
+            }
+            let new_id = next_id;
+            let source_dir = staging.join("Mods").join(package.id.to_string());
+            let final_dir = library.library_dir.join(new_id.to_string());
+            if final_dir.exists() {
+                rollback_moved_backup_packages(&moved);
+                return Err(format!(
+                    "模组库目录 {} 已存在，已取消导入。",
+                    final_dir.display()
+                ));
+            }
+            if let Err(error) = fs::rename(&source_dir, &final_dir) {
+                rollback_moved_backup_packages(&moved);
+                return Err(format!(
+                    "无法把备份中的模组“{}”移入模组库：{error}",
+                    package.name
+                ));
+            }
+            moved.push((source_dir, final_dir));
+            restored.push(ModPackage {
+                id: new_id,
+                name: package.name,
+                version: package.version,
+                author: package.author,
+                source_archive: package.source_archive,
+                components: package.components,
+                enabled: false,
+                deployed_mods_dir: None,
+            });
+            next_id = next_id.saturating_add(1);
+        }
+        let mut new_store = library.store.clone();
+        new_store.packages.extend(restored.iter().cloned());
+        new_store.next_id = next_id;
+        if let Err(error) = library.save_store(&new_store) {
+            rollback_moved_backup_packages(&moved);
+            return Err(format!("保存模组库记录失败，已取消本次导入：{error}"));
+        }
+        library.store = new_store;
+        Ok(BackupImportReport {
+            total,
+            imported: restored.len(),
+            skipped,
+            conflicts,
+        })
+    })();
+    let _ = fs::remove_dir_all(&staging);
+    result
+}
+
+fn extract_mod_archive(archive_path: &Path, destination: &Path) -> Result<(), String> {
+    extract_archive_limited(
+        archive_path,
+        destination,
+        MAX_ARCHIVE_ENTRIES,
+        MAX_EXTRACTED_BYTES,
+        "模组包",
+    )
+}
+
+fn extract_backup_archive(archive_path: &Path, destination: &Path) -> Result<(), String> {
+    extract_archive_limited(
+        archive_path,
+        destination,
+        MAX_BACKUP_ENTRIES,
+        MAX_BACKUP_BYTES,
+        "备份压缩包",
+    )
+}
+
+fn extract_archive_limited(
+    archive_path: &Path,
+    destination: &Path,
+    max_entries: usize,
+    max_bytes: u64,
+    label: &str,
+) -> Result<(), String> {
+    let file = File::open(archive_path).map_err(|error| format!("无法读取{label}：{error}"))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|error| format!("{label}不是有效的 zip 文件：{error}"))?;
+    if archive.len() > max_entries {
+        return Err(format!(
+            "{label}包含过多文件（{} 个），已取消导入。",
             archive.len()
         ));
     }
@@ -839,15 +1470,15 @@ fn extract_mod_archive(archive_path: &Path, destination: &Path) -> Result<(), St
     for index in 0..archive.len() {
         let mut entry = archive
             .by_index(index)
-            .map_err(|error| format!("读取模组包内容失败：{error}"))?;
+            .map_err(|error| format!("读取{label}内容失败：{error}"))?;
         let Some(relative_path) = entry.enclosed_name() else {
-            return Err("模组包中包含不安全的路径，已取消导入。".to_owned());
+            return Err(format!("{label}中包含不安全的路径，已取消导入。"));
         };
         if entry
             .unix_mode()
             .is_some_and(|mode| mode & 0o170000 == 0o120000)
         {
-            return Err("模组包中包含符号链接，已拒绝导入。".to_owned());
+            return Err(format!("{label}中包含符号链接，已拒绝导入。"));
         }
         let output_path = destination.join(relative_path);
         if entry.is_dir() {
@@ -855,20 +1486,26 @@ fn extract_mod_archive(archive_path: &Path, destination: &Path) -> Result<(), St
                 .map_err(|error| format!("无法创建解压子目录：{error}"))?;
             continue;
         }
-        if entry.size() > MAX_EXTRACTED_BYTES.saturating_sub(extracted_bytes) {
-            return Err("模组包解压后超过 4 GiB 上限，已取消导入。".to_owned());
+        if entry.size() > max_bytes.saturating_sub(extracted_bytes) {
+            return Err(format!(
+                "{label}解压后超过 {} 上限，已取消导入。",
+                format_bytes(max_bytes)
+            ));
         }
         if let Some(parent) = output_path.parent() {
             fs::create_dir_all(parent).map_err(|error| format!("无法创建解压子目录：{error}"))?;
         }
         let mut output =
             File::create(&output_path).map_err(|error| format!("无法写入解压文件：{error}"))?;
-        let remaining = MAX_EXTRACTED_BYTES.saturating_sub(extracted_bytes);
+        let remaining = max_bytes.saturating_sub(extracted_bytes);
         let mut limited = (&mut entry).take(remaining.saturating_add(1));
         let written = io::copy(&mut limited, &mut output)
-            .map_err(|error| format!("解压模组包失败：{error}"))?;
+            .map_err(|error| format!("解压{label}失败：{error}"))?;
         if written > remaining {
-            return Err("模组包解压后超过 4 GiB 上限，已取消导入。".to_owned());
+            return Err(format!(
+                "{label}解压后超过 {} 上限，已取消导入。",
+                format_bytes(max_bytes)
+            ));
         }
         extracted_bytes = extracted_bytes.saturating_add(written);
     }
@@ -1535,14 +2172,21 @@ impl ModManager {
     }
 
     fn ensure_loaded(&mut self) {
+        self.ensure_loaded_with(config::ensure_manager_dir);
+    }
+
+    fn ensure_loaded_with(&mut self, resolve_default: impl FnOnce() -> Result<PathBuf, String>) {
         if self.loaded {
             return;
         }
         self.loaded = true;
         let root = match &self.root {
             Some(root) => root.clone(),
-            None => match config::ensure_manager_dir() {
-                Ok(root) => root,
+            None => match resolve_default() {
+                Ok(root) => {
+                    self.root = Some(root.clone());
+                    root
+                }
                 Err(error) => {
                     self.load_error = Some(error);
                     return;
@@ -1553,6 +2197,67 @@ impl ModManager {
             Ok(library) => self.library = Some(library),
             Err(error) => self.load_error = Some(error),
         }
+    }
+
+    pub(crate) fn manager_root(&mut self) -> Result<PathBuf, String> {
+        self.ensure_loaded();
+        if let Some(error) = &self.load_error {
+            return Err(error.clone());
+        }
+        self.root
+            .clone()
+            .ok_or_else(|| "无法定位 LMManager 目录。".to_owned())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn package_count(&mut self) -> Result<usize, String> {
+        self.ensure_loaded();
+        if let Some(error) = &self.load_error {
+            return Err(error.clone());
+        }
+        Ok(self
+            .library
+            .as_ref()
+            .map_or(0, |library| library.store.packages.len()))
+    }
+
+    pub(crate) fn backup_package_options(&mut self) -> Result<Vec<BackupPackageOption>, String> {
+        self.ensure_loaded();
+        if let Some(error) = &self.load_error {
+            return Err(error.clone());
+        }
+        let Some(library) = self.library.as_ref() else {
+            return Err("模组库尚未加载。".to_owned());
+        };
+        let mut options: Vec<BackupPackageOption> = library
+            .store
+            .packages
+            .iter()
+            .map(|package| BackupPackageOption {
+                id: package.id,
+                name: package.name.clone(),
+                version: package.version.clone(),
+                author: package.author.clone(),
+            })
+            .collect();
+        options.sort_by(|left, right| {
+            left.name
+                .to_lowercase()
+                .cmp(&right.name.to_lowercase())
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        Ok(options)
+    }
+
+    /// 备份导入可能绕过当前实例直接更新 mods.json，完成后重新读取模组库。
+    pub(crate) fn reload_library(&mut self) {
+        self.loaded = false;
+        self.library = None;
+        self.load_error = None;
+        self.candidate_error = None;
+        self.candidates.clear();
+        self.notice = None;
+        self.ensure_loaded();
     }
 
     fn refresh_candidates(&mut self) {
@@ -2765,7 +3470,7 @@ fn candidates_section(
     });
 }
 
-fn format_bytes(bytes: u64) -> String {
+pub(crate) fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -2784,7 +3489,7 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use std::{
-        io::Write,
+        io::{Read, Write},
         sync::atomic::{AtomicU64, Ordering},
     };
 
@@ -2870,6 +3575,15 @@ mod tests {
         write_demo_archive(&archive, "DemoMod", "Demo Mod", "Example.DemoMod");
         let library = ModLibrary::load(&manager).expect("load library");
         (temp, manager, archive, library)
+    }
+
+    fn two_package_library(label: &str) -> (TempDir, PathBuf) {
+        let (temp, manager, archive, mut library) = demo_library(label);
+        library.import_archive(&archive).expect("import first mod");
+        let second = manager.join("Downloads").join("Second Mod-2.zip");
+        write_demo_archive(&second, "SecondMod", "Second Mod", "Example.SecondMod");
+        library.import_archive(&second).expect("import second mod");
+        (temp, manager)
     }
 
     fn fake_game(temp: &TempDir) -> PathBuf {
@@ -3410,6 +4124,323 @@ mod tests {
         assert!(error.contains("不安全的路径"));
         assert!(!temp.0.join("outside.txt").exists());
         assert!(library.store.packages.is_empty());
+    }
+
+    #[test]
+    fn library_backup_round_trips_and_reimport_skips_conflicts() {
+        let (temp, manager) = two_package_library("backup-roundtrip");
+        let config_path = manager
+            .join("Mods")
+            .join("1")
+            .join("DemoMod")
+            .join("config.json");
+        let config_text = "{\n  \"keep\": true\n}\n";
+        fs::write(&config_path, config_text).expect("write generated config");
+        fs::create_dir_all(manager.join("Mods").join("1").join("DemoMod").join("empty"))
+            .expect("create empty directory");
+        let backup = temp.0.join("library-backup.zip");
+        let report = export_library_backup(&manager, &backup).expect("export library");
+        assert_eq!(report.package_count, 2);
+        assert!(report.file_count >= 5);
+        assert!(report.bytes > 0);
+        assert_eq!(report.path, backup);
+
+        let mut archive = zip::ZipArchive::new(File::open(&backup).unwrap()).unwrap();
+        let mut manifest_text = String::new();
+        archive
+            .by_name(BACKUP_MANIFEST_FILE)
+            .expect("backup manifest")
+            .read_to_string(&mut manifest_text)
+            .expect("read backup manifest");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&manifest_text).expect("parse backup manifest");
+        assert_eq!(manifest["format"], BACKUP_FORMAT);
+        assert_eq!(manifest["version"].as_u64(), Some(BACKUP_VERSION as u64));
+        assert_eq!(manifest["packages"].as_array().map(Vec::len), Some(2));
+        let names: Vec<String> = (0..archive.len())
+            .map(|index| {
+                archive
+                    .by_index(index)
+                    .unwrap()
+                    .name()
+                    .unwrap()
+                    .into_owned()
+            })
+            .collect();
+        assert!(
+            names
+                .iter()
+                .any(|name| name == "Mods/1/DemoMod/config.json")
+        );
+        assert!(
+            names
+                .iter()
+                .any(|name| { name == "Mods/1/DemoMod/empty/" || name == "Mods/1/DemoMod/empty" })
+        );
+        assert!(!names.iter().any(|name| {
+            name.starts_with("Downloads/")
+                || name.starts_with("Backups/")
+                || name.contains("nexus_api_key")
+        }));
+        drop(archive);
+
+        let restored = TempDir::new("backup-restored");
+        let report = import_library_backup(&restored.0, &backup).expect("import backup");
+        assert_eq!((report.total, report.imported, report.skipped), (2, 2, 0));
+        assert!(report.conflicts.is_empty());
+        let library = ModLibrary::load(&restored.0).expect("load restored library");
+        assert_eq!(library.store.packages.len(), 2);
+        assert!(library.store.packages.iter().all(|package| {
+            !package.enabled
+                && package.deployed_mods_dir.is_none()
+                && package
+                    .components
+                    .iter()
+                    .all(|component| component.link_name.is_none())
+        }));
+        assert_eq!(
+            fs::read_to_string(
+                restored
+                    .0
+                    .join("Mods")
+                    .join("1")
+                    .join("DemoMod")
+                    .join("config.json")
+            )
+            .expect("restored config"),
+            config_text
+        );
+
+        let report = import_library_backup(&restored.0, &backup).expect("re-import backup");
+        assert_eq!((report.total, report.imported, report.skipped), (2, 0, 2));
+        assert!(
+            report
+                .conflicts
+                .iter()
+                .any(|conflict| conflict.name == "Demo Mod"
+                    && conflict.reason.contains("Example.DemoMod"))
+        );
+        let library = ModLibrary::load(&restored.0).expect("reload restored library");
+        assert_eq!(library.store.packages.len(), 2);
+        assert_eq!(
+            fs::read_dir(restored.0.join("Mods"))
+                .expect("read restored mods")
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .count(),
+            2
+        );
+        let staging_dirs = fs::read_dir(&restored.0)
+            .expect("read restored manager")
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".backup-import-")
+            })
+            .count();
+        assert_eq!(staging_dirs, 0);
+    }
+
+    #[test]
+    fn backup_import_only_skips_conflicting_packages() {
+        let (source_temp, source_root) = two_package_library("backup-conflict-source");
+        let backup = source_temp.0.join("library-backup.zip");
+        export_library_backup(&source_root, &backup).expect("export source library");
+
+        let destination = TempDir::new("backup-conflict-destination");
+        let existing_archive = destination.0.join("Demo Mod-1.zip");
+        write_demo_archive(&existing_archive, "DemoMod", "Demo Mod", "Example.DemoMod");
+        let mut existing_library = ModLibrary::load(&destination.0).expect("load destination");
+        existing_library
+            .import_archive(&existing_archive)
+            .expect("import existing demo mod");
+        let existing_config = destination
+            .0
+            .join("Mods")
+            .join("1")
+            .join("DemoMod")
+            .join("config.json");
+        fs::write(&existing_config, "existing-config").expect("seed existing config");
+        drop(existing_library);
+
+        let report =
+            import_library_backup(&destination.0, &backup).expect("import backup with conflict");
+        assert_eq!((report.total, report.imported, report.skipped), (2, 1, 1));
+        assert_eq!(report.conflicts.len(), 1);
+        assert_eq!(report.conflicts[0].name, "Demo Mod");
+        assert!(report.conflicts[0].reason.contains("Example.DemoMod"));
+        let library = ModLibrary::load(&destination.0).expect("reload destination");
+        assert_eq!(library.store.packages.len(), 2);
+        let existing = library
+            .store
+            .packages
+            .iter()
+            .find(|package| package.id == 1)
+            .expect("existing package remains");
+        assert_eq!(existing.name, "Demo Mod");
+        let imported = library
+            .store
+            .packages
+            .iter()
+            .find(|package| package.name == "Second Mod")
+            .expect("non-conflicting package imported");
+        assert_eq!(imported.id, 2);
+        assert!(!imported.enabled);
+        assert!(
+            imported
+                .components
+                .iter()
+                .all(|component| component.link_name.is_none())
+        );
+        assert_eq!(
+            fs::read_to_string(&existing_config).expect("existing config remains"),
+            "existing-config"
+        );
+    }
+
+    #[test]
+    fn backup_import_rejects_non_lmm_archives_without_changing_library() {
+        let temp = TempDir::new("backup-non-lmm");
+        let archive = temp.0.join("ordinary-mod.zip");
+        let manifest_text = manifest("Demo Mod", "Example.DemoMod", "1.0.0");
+        write_archive(&archive, &[("DemoMod/manifest.json", &manifest_text)]);
+        let manager = temp.0.join("LMManager");
+        let error =
+            import_library_backup(&manager, &archive).expect_err("ordinary archive must fail");
+        assert!(error.contains("lmm-library-backup.json") || error.contains("不是 LMM"));
+        let library = ModLibrary::load(&manager).expect("library remains readable");
+        assert!(library.store.packages.is_empty());
+        assert!(
+            fs::read_dir(&manager)
+                .expect("read manager directory")
+                .flatten()
+                .all(|entry| !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".backup-import-"))
+        );
+    }
+
+    #[test]
+    fn backup_import_rejects_unsafe_component_paths_and_empty_export_has_no_file() {
+        let temp = TempDir::new("backup-unsafe");
+        let archive = temp.0.join("unsafe-backup.zip");
+        let metadata = serde_json::json!({
+            "format": BACKUP_FORMAT,
+            "version": BACKUP_VERSION,
+            "packages": [{
+                "id": 1,
+                "name": "Bad Mod",
+                "components": [{
+                    "relative_dir": "../outside",
+                    "name": "Bad Mod",
+                    "version": "1.0.0",
+                    "author": "Tester",
+                    "unique_id": "Example.Bad"
+                }]
+            }]
+        })
+        .to_string();
+        let manifest_text = manifest("Bad Mod", "Example.Bad", "1.0.0");
+        write_archive(
+            &archive,
+            &[
+                (BACKUP_MANIFEST_FILE, &metadata),
+                ("Mods/1/manifest.json", &manifest_text),
+            ],
+        );
+        let manager = temp.0.join("LMManager");
+        let error =
+            import_library_backup(&manager, &archive).expect_err("unsafe path must be rejected");
+        assert!(error.contains("不安全的组件目录"));
+        assert!(
+            ModLibrary::load(&manager)
+                .expect("library remains readable")
+                .store
+                .packages
+                .is_empty()
+        );
+
+        let empty_manager = temp.0.join("empty-LMManager");
+        fs::create_dir_all(&empty_manager).expect("create empty manager");
+        let destination = temp.0.join("empty-backup.zip");
+        let error = export_library_backup(&empty_manager, &destination)
+            .expect_err("empty library cannot export");
+        assert!(error.contains("模组库为空"));
+        assert!(!destination.exists());
+    }
+
+    #[test]
+    fn backup_export_only_includes_selected_packages() {
+        let (temp, manager) = two_package_library("backup-selected");
+        let selected = HashSet::from([2u64]);
+        let backup = temp.0.join("selected-backup.zip");
+        let report = export_library_backup_selected(&manager, &backup, &selected)
+            .expect("export selected library");
+        assert_eq!(report.package_count, 1);
+        assert_eq!(report.path, backup);
+
+        let mut archive = zip::ZipArchive::new(File::open(&backup).unwrap()).unwrap();
+        let mut manifest_text = String::new();
+        archive
+            .by_name(BACKUP_MANIFEST_FILE)
+            .expect("backup manifest")
+            .read_to_string(&mut manifest_text)
+            .expect("read backup manifest");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&manifest_text).expect("parse backup manifest");
+        let packages = manifest["packages"].as_array().expect("manifest packages");
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0]["name"], "Second Mod");
+        for index in 0..archive.len() {
+            let name = archive
+                .by_index(index)
+                .expect("open backup entry")
+                .name()
+                .expect("entry name")
+                .into_owned();
+            assert!(
+                name == BACKUP_MANIFEST_FILE || name.starts_with("Mods/2/"),
+                "unexpected entry: {name}"
+            );
+        }
+        drop(archive);
+
+        let destination = TempDir::new("backup-selected-destination");
+        let report =
+            import_library_backup(&destination.0, &backup).expect("import selected backup");
+        assert_eq!((report.total, report.imported, report.skipped), (1, 1, 0));
+        let library = ModLibrary::load(&destination.0).expect("reload destination");
+        assert_eq!(library.store.packages.len(), 1);
+        assert_eq!(library.store.packages[0].name, "Second Mod");
+        assert!(!library.store.packages[0].enabled);
+
+        let empty_destination = temp.0.join("nothing-selected.zip");
+        let error = export_library_backup_selected(&manager, &empty_destination, &HashSet::new())
+            .expect_err("empty selection cannot export");
+        assert!(error.contains("没有选择要导出的模组"));
+        assert!(!empty_destination.exists());
+    }
+
+    #[test]
+    fn manager_root_is_retained_when_resolved_from_defaults() {
+        let temp = TempDir::new("manager-root-default");
+        let root = temp.0.join("LMManager");
+        let mut manager = ModManager::default();
+        manager.ensure_loaded_with(|| {
+            fs::create_dir_all(&root).expect("create resolved manager root");
+            Ok(root.clone())
+        });
+        assert_eq!(manager.manager_root().expect("manager root"), root);
+        assert_eq!(manager.package_count().expect("package count"), 0);
+        assert!(
+            manager
+                .backup_package_options()
+                .expect("backup options")
+                .is_empty()
+        );
     }
 
     #[test]

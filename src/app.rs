@@ -12,6 +12,7 @@ use eframe::egui::{
 
 use crate::icons::{self, NavIcon};
 use crate::{
+    backup::BackupManager,
     browse::{BrowseState, NexusKeySettings},
     config,
     downloads::DownloadManager,
@@ -332,6 +333,7 @@ pub struct LmmApp {
     nexus_key: NexusKeySettings,
     ai_settings: AiSettings,
     localization: LocalizationManager,
+    backup: BackupManager,
     downloads: DownloadManager,
     mods: ModManager,
 }
@@ -397,6 +399,7 @@ impl LmmApp {
             nexus_key: NexusKeySettings::default(),
             ai_settings: AiSettings::default(),
             localization: LocalizationManager::default(),
+            backup: BackupManager::default(),
             downloads: DownloadManager::default(),
             mods: ModManager::default(),
         };
@@ -1680,6 +1683,7 @@ impl LmmApp {
         self.poll_installer(&ctx);
         self.poll_smapi_change(&ctx);
         self.localization.pump(&ctx);
+        self.backup.pump(&ctx, &mut self.mods);
         let saved_key = self.nexus_key.saved_key().map(str::to_owned);
         if self.downloads.pump(&ctx, saved_key.as_deref()) {
             self.current = Page::Download;
@@ -1746,9 +1750,10 @@ impl LmmApp {
                             ui.ctx().request_repaint();
                         }
                     }
+                    Page::Backup => self.backup.show(ui, rect, &mut self.mods),
                     _ => {}
                 }
-                // 备份、关于目前保持空白，仅保留背景。
+                // 关于页目前保持空白，仅保留背景。
             });
     }
 }
@@ -2234,6 +2239,32 @@ mod tests {
     }
 
     #[test]
+    fn backup_page_shows_export_and_import_controls() {
+        let temp = TempDir::new("backup-page");
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut app = LmmApp {
+            current: Page::Backup,
+            mods: ModManager::from_root(temp.0.join("LMManager")),
+            ..LmmApp::default()
+        };
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 0.0);
+        for expected in [
+            "备份",
+            "模组库压缩包",
+            "导出模组库",
+            "导入压缩包…",
+            "备份文件夹",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:#?}"
+            );
+        }
+        assert!(!texts.iter().any(|text| text == "欢迎使用"));
+    }
+
+    #[test]
     fn settings_page_includes_ai_translation_interface_configuration() {
         let ctx = egui::Context::default();
         theme::configure(&ctx);
@@ -2412,7 +2443,11 @@ mod tests {
     fn pointer_clicks_switch_pages_and_only_home_has_content() {
         let ctx = egui::Context::default();
         theme::configure(&ctx);
-        let mut app = LmmApp::default();
+        let temp = TempDir::new("page-switch");
+        let mut app = LmmApp {
+            mods: ModManager::from_root(temp.0.join("LMManager")),
+            ..LmmApp::default()
+        };
 
         let home_texts = run_frame(&ctx, &mut app, Vec::new(), 0.0);
         assert!(home_texts.iter().any(|text| text == "星露谷mod管理器"));

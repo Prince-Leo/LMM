@@ -137,6 +137,8 @@ struct SmapiManifest {
         deserialize_with = "deserialize_update_keys"
     )]
     update_keys: Vec<String>,
+    #[serde(rename = "EntryDll", alias = "entryDll", default)]
+    entry_dll: String,
 }
 
 fn deserialize_update_keys<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
@@ -366,6 +368,10 @@ impl ModLibrary {
                     ));
                 }
             }
+            let primary_index = discovered
+                .iter()
+                .position(|component| !component.manifest.entry_dll.trim().is_empty())
+                .unwrap_or(0);
             let components: Vec<ModComponent> = discovered
                 .into_iter()
                 .map(|component| {
@@ -382,7 +388,7 @@ impl ModLibrary {
                     }
                 })
                 .collect();
-            let first = &components[0];
+            let first = &components[primary_index];
             let package = ModPackage {
                 id,
                 name: first.name.clone(),
@@ -732,6 +738,7 @@ fn discover_components_in(
                 version: manifest.version.trim().to_owned(),
                 unique_id: manifest.unique_id.trim().to_owned(),
                 update_keys: manifest.update_keys,
+                entry_dll: manifest.entry_dll.trim().to_owned(),
             },
         });
         return Ok(());
@@ -2677,6 +2684,59 @@ mod tests {
             package_library_directory(&library, 1),
             Some(manager.join("Mods").join("1"))
         );
+    }
+
+    #[test]
+    fn content_pack_sibling_does_not_replace_the_main_dll_as_package_name() {
+        let temp = TempDir::new("main-component");
+        let archive = temp.0.join("Better Junimos-style.zip");
+        let main_manifest = manifest("Better Junimos", "Example.BetterJunimos", "3.2.0");
+        let content_pack_manifest = r#"{
+            "Name": "[CP] Better Junimos Config Wizard",
+            "Author": "Content Pack Author",
+            "Version": "3.2.0",
+            "UniqueID": "Example.BetterJunimos.ConfigWizard",
+            "ContentPackFor": {"UniqueID": "Pathoschild.ContentPatcher"},
+            "UpdateKeys": []
+        }"#;
+        write_archive(
+            &archive,
+            &[
+                (
+                    "BetterJunimos/[CP] Better Junimos Config Wizard/manifest.json",
+                    content_pack_manifest,
+                ),
+                ("BetterJunimos/BetterJunimos/manifest.json", &main_manifest),
+            ],
+        );
+        let manager = temp.0.join("LMManager");
+        fs::create_dir_all(manager.join("Downloads")).expect("create downloads");
+        let mut library = ModLibrary::load(&manager).expect("load library");
+        library.import_archive(&archive).expect("import bundle");
+        let package = &library.store.packages[0];
+        assert_eq!(package.components.len(), 2);
+        assert_eq!(
+            package.components[0].name, "[CP] Better Junimos Config Wizard",
+            "content packs sort before the main folder in this archive"
+        );
+        assert_eq!(package.components[1].name, "Better Junimos");
+        assert_eq!(package.name, "Better Junimos");
+        assert_eq!(package.author, "Test Author");
+
+        let game = fake_game(&temp);
+        library.enable_package(1, &game).expect("enable bundle");
+        let game_mods = game.join("Mods");
+        assert!(is_directory_link(&game_mods.join("BetterJunimos")));
+        assert!(is_directory_link(
+            &game_mods.join("[CP] Better Junimos Config Wizard")
+        ));
+        assert_eq!(
+            package_library_directory(&library, 1),
+            Some(manager.join("Mods").join("1"))
+        );
+        library.disable_package(1, &game).expect("disable bundle");
+        assert!(!game_mods.join("BetterJunimos").exists());
+        assert!(!game_mods.join("[CP] Better Junimos Config Wizard").exists());
     }
 
     #[test]

@@ -51,6 +51,8 @@ struct ModComponent {
     link_name: Option<String>,
     #[serde(default)]
     nexus_mod_id: Option<u64>,
+    #[serde(default)]
+    required_dependencies: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +141,79 @@ struct SmapiManifest {
     update_keys: Vec<String>,
     #[serde(rename = "EntryDll", alias = "entryDll", default)]
     entry_dll: String,
+    #[serde(rename = "Dependencies", alias = "dependencies", default)]
+    dependencies: Vec<SmapiDependency>,
+    #[serde(rename = "ContentPackFor", alias = "contentPackFor", default)]
+    content_pack_for: Option<SmapiContentPackFor>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SmapiDependency {
+    #[serde(
+        rename = "UniqueID",
+        alias = "UniqueId",
+        alias = "uniqueId",
+        alias = "uniqueid",
+        alias = "uniqueID",
+        alias = "unique_id",
+        default
+    )]
+    unique_id: String,
+    #[serde(
+        rename = "IsRequired",
+        alias = "isRequired",
+        alias = "is_required",
+        default = "dependency_required_by_default"
+    )]
+    required: bool,
+}
+
+fn dependency_required_by_default() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SmapiContentPackFor {
+    #[serde(
+        rename = "UniqueID",
+        alias = "UniqueId",
+        alias = "uniqueId",
+        alias = "uniqueid",
+        alias = "uniqueID",
+        alias = "unique_id",
+        default
+    )]
+    unique_id: String,
+}
+
+fn required_dependency_ids(manifest: &SmapiManifest) -> Vec<String> {
+    let mut dependencies = Vec::new();
+    for dependency in &manifest.dependencies {
+        if dependency.required && !dependency.unique_id.trim().is_empty() {
+            push_unique_dependency(&mut dependencies, dependency.unique_id.trim());
+        }
+    }
+    if let Some(content_pack_for) = &manifest.content_pack_for
+        && !content_pack_for.unique_id.trim().is_empty()
+    {
+        push_unique_dependency(&mut dependencies, content_pack_for.unique_id.trim());
+    }
+    dependencies
+}
+
+fn push_unique_dependency(dependencies: &mut Vec<String>, unique_id: &str) {
+    if !dependencies
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(unique_id))
+    {
+        dependencies.push(unique_id.to_owned());
+    }
+}
+
+fn is_builtin_dependency(unique_id: &str) -> bool {
+    ["SMAPI", "SMAPI.ConsoleCommands", "SMAPI.SaveBackup"]
+        .iter()
+        .any(|builtin| unique_id.eq_ignore_ascii_case(builtin))
 }
 
 fn deserialize_update_keys<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
@@ -203,18 +278,20 @@ impl ModLibrary {
             store_path,
             store,
         };
-        library.hydrate_nexus_ids();
+        library.hydrate_component_metadata();
         Ok(library)
     }
 
-    /// 旧版本导入的模组记录里没有封面信息，加载时从 manifest.json 补齐 Nexus 尾号。
-    fn hydrate_nexus_ids(&mut self) {
+    /// 旧版本导入的模组记录里没有封面和依赖信息，加载时从 manifest.json 补齐。
+    fn hydrate_component_metadata(&mut self) {
         let library_dir = self.library_dir.clone();
         let mut changed = false;
         for package in &mut self.store.packages {
             let package_dir = library_dir.join(package.id.to_string());
             for component in &mut package.components {
-                if component.nexus_mod_id.is_some() {
+                let needs_nexus_id = component.nexus_mod_id.is_none();
+                let needs_dependencies = component.required_dependencies.is_empty();
+                if !needs_nexus_id && !needs_dependencies {
                     continue;
                 }
                 let directory = if component.relative_dir.is_empty() {
@@ -228,9 +305,18 @@ impl ModLibrary {
                 let Ok(manifest) = read_smapi_manifest(&manifest_path) else {
                     continue;
                 };
-                if let Some(id) = nexus_mod_id_from_update_keys(&manifest.update_keys) {
+                if needs_nexus_id
+                    && let Some(id) = nexus_mod_id_from_update_keys(&manifest.update_keys)
+                {
                     component.nexus_mod_id = Some(id);
                     changed = true;
+                }
+                if needs_dependencies {
+                    let dependencies = required_dependency_ids(&manifest);
+                    if !dependencies.is_empty() {
+                        component.required_dependencies = dependencies;
+                        changed = true;
+                    }
                 }
             }
         }
@@ -377,6 +463,7 @@ impl ModLibrary {
                 .map(|component| {
                     let nexus_mod_id =
                         nexus_mod_id_from_update_keys(&component.manifest.update_keys);
+                    let required_dependencies = required_dependency_ids(&component.manifest);
                     ModComponent {
                         relative_dir: component.relative_dir,
                         name: component.manifest.name,
@@ -385,6 +472,7 @@ impl ModLibrary {
                         unique_id: component.manifest.unique_id,
                         link_name: None,
                         nexus_mod_id,
+                        required_dependencies,
                     }
                 })
                 .collect();
@@ -428,6 +516,80 @@ impl ModLibrary {
         Ok(package.name)
     }
 
+    fn validate_dependencies(&self, target: &ModPackage) -> Result<(), String> {
+        let mut pending_packages = VecDeque::from([target.id]);
+        let mut visited_packages = HashSet::new();
+        let mut missing_ids = HashSet::new();
+        let mut missing = Vec::new();
+        let mut disabled_ids = HashSet::new();
+        let mut disabled = Vec::new();
+
+        while let Some(package_id) = pending_packages.pop_front() {
+            if !visited_packages.insert(package_id) {
+                continue;
+            }
+            let Some(package) = self
+                .store
+                .packages
+                .iter()
+                .find(|package| package.id == package_id)
+            else {
+                continue;
+            };
+            for component in &package.components {
+                for dependency in &component.required_dependencies {
+                    let dependency = dependency.trim();
+                    if dependency.is_empty() || is_builtin_dependency(dependency) {
+                        continue;
+                    }
+                    let Some(owner) = self.store.packages.iter().find(|candidate| {
+                        candidate
+                            .components
+                            .iter()
+                            .any(|component| component.unique_id.eq_ignore_ascii_case(dependency))
+                    }) else {
+                        if missing_ids.insert(dependency.to_ascii_lowercase()) {
+                            missing.push(dependency.to_owned());
+                        }
+                        continue;
+                    };
+                    if owner.id == target.id || owner.enabled {
+                        pending_packages.push_back(owner.id);
+                        continue;
+                    }
+                    if disabled_ids.insert(dependency.to_ascii_lowercase()) {
+                        let dependency_name = owner
+                            .components
+                            .iter()
+                            .find(|component| component.unique_id.eq_ignore_ascii_case(dependency))
+                            .map(|component| component.name.trim())
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or(owner.name.trim());
+                        disabled.push(format!("{dependency_name}（{dependency}）"));
+                    }
+                }
+            }
+        }
+
+        if missing.is_empty() && disabled.is_empty() {
+            return Ok(());
+        }
+        missing.sort_by_key(|value| value.to_lowercase());
+        disabled.sort_by_key(|value| value.to_lowercase());
+        let mut reasons = Vec::new();
+        if !missing.is_empty() {
+            reasons.push(format!("未安装或未导入：{}", missing.join("、")));
+        }
+        if !disabled.is_empty() {
+            reasons.push(format!("已安装但开关未打开：{}", disabled.join("、")));
+        }
+        Err(format!(
+            "无法打开“{}”的开关。前置模组检查未通过：{}。请先在下载页导入缺失的前置模组，再在“管理”页打开前置模组的开关。",
+            target.name,
+            reasons.join("；")
+        ))
+    }
+
     fn enable_package(&mut self, id: u64, game_dir: &Path) -> Result<(), String> {
         if !game_dir.is_dir() {
             return Err("星露谷游戏目录不存在，无法打开模组开关。".to_owned());
@@ -441,6 +603,7 @@ impl ModLibrary {
         if self.store.packages[index].enabled {
             return Err("这个模组的开关已经打开。".to_owned());
         }
+        self.validate_dependencies(&self.store.packages[index])?;
         let mods_dir = game_dir.join("Mods");
         fs::create_dir_all(&mods_dir)
             .map_err(|error| format!("无法创建游戏 Mods 目录：{error}"))?;
@@ -739,6 +902,8 @@ fn discover_components_in(
                 unique_id: manifest.unique_id.trim().to_owned(),
                 update_keys: manifest.update_keys,
                 entry_dll: manifest.entry_dll.trim().to_owned(),
+                dependencies: manifest.dependencies,
+                content_pack_for: manifest.content_pack_for,
             },
         });
         return Ok(());
@@ -2543,6 +2708,33 @@ mod tests {
     }
 
     #[test]
+    fn required_dependencies_include_framework_and_skip_optional() {
+        let manifest: SmapiManifest = serde_json::from_str(
+            r#"{
+                "Name": "Dependent Mod",
+                "UniqueID": "Example.Dependent",
+                "Version": "1.0.0",
+                "Dependencies": [
+                    {"UniqueID": "Example.Required"},
+                    {"UniqueID": "Example.Optional", "IsRequired": false},
+                    {"UniqueID": "Example.Explicit", "IsRequired": true},
+                    {"UniqueID": "Example.Required"}
+                ],
+                "ContentPackFor": {"UniqueID": "Pathoschild.ContentPatcher"}
+            }"#,
+        )
+        .expect("parse manifest dependencies");
+        assert_eq!(
+            required_dependency_ids(&manifest),
+            [
+                "Example.Required",
+                "Example.Explicit",
+                "Pathoschild.ContentPatcher"
+            ]
+        );
+    }
+
+    #[test]
     fn enable_disable_preserves_generated_config_in_the_library() {
         let (temp, manager, archive, mut library) = demo_library("config-lifecycle");
         assert_eq!(library.pending_archives().expect("scan downloads").len(), 1);
@@ -2636,6 +2828,113 @@ mod tests {
     }
 
     #[test]
+    fn enabling_checks_dependencies_installed_and_enabled_through_the_chain() {
+        let temp = TempDir::new("dependency-check");
+        let manager = temp.0.join("LMManager");
+        let downloads = manager.join("Downloads");
+        fs::create_dir_all(&downloads).expect("create downloads");
+        let core_manifest = manifest("Core Mod", "Example.Core", "1.0.0");
+        let middle_manifest = r#"{
+            "Name": "Middle Mod",
+            "Author": "Test Author",
+            "Version": "1.0.0",
+            "UniqueID": "Example.Middle",
+            "EntryDll": "Middle.dll",
+            "Dependencies": [{"UniqueID": "Example.Core"}]
+        }"#;
+        let top_manifest = r#"{
+            "Name": "Top Mod",
+            "Author": "Test Author",
+            "Version": "1.0.0",
+            "UniqueID": "Example.Top",
+            "EntryDll": "Top.dll",
+            "Dependencies": [
+                {"UniqueID": "Example.Middle", "IsRequired": true},
+                {"UniqueID": "Example.NotInstalledOptional", "IsRequired": false}
+            ]
+        }"#;
+        write_archive(
+            &downloads.join("Core.zip"),
+            &[("Core/manifest.json", &core_manifest)],
+        );
+        write_archive(
+            &downloads.join("Middle.zip"),
+            &[("Middle/manifest.json", middle_manifest)],
+        );
+        write_archive(
+            &downloads.join("Top.zip"),
+            &[("Top/manifest.json", top_manifest)],
+        );
+        let mut library = ModLibrary::load(&manager).expect("load library");
+        for archive in ["Core.zip", "Middle.zip", "Top.zip"] {
+            library
+                .import_archive(&downloads.join(archive))
+                .expect("import dependency test archive");
+        }
+        let game = fake_game(&temp);
+
+        let error = library
+            .enable_package(2, &game)
+            .expect_err("middle requires core to be enabled");
+        assert!(error.contains("前置模组检查未通过"));
+        assert!(error.contains("Core Mod（Example.Core）"));
+        assert!(error.contains("开关未打开"));
+        assert!(!game.join("Mods").join("Middle").exists());
+        assert!(!library.store.packages[1].enabled);
+
+        let error = library
+            .enable_package(3, &game)
+            .expect_err("top requires middle");
+        assert!(error.contains("Middle Mod（Example.Middle）"));
+
+        library.enable_package(1, &game).expect("enable core");
+        library.enable_package(2, &game).expect("enable middle");
+        library.disable_package(1, &game).expect("disable core");
+        let error = library
+            .enable_package(3, &game)
+            .expect_err("enabled middle still needs the disabled core");
+        assert!(error.contains("Core Mod（Example.Core）"));
+
+        library.enable_package(1, &game).expect("re-enable core");
+        library
+            .enable_package(3, &game)
+            .expect("optional missing dependency must not block top");
+        assert!(library.store.packages[2].enabled);
+    }
+
+    #[test]
+    fn enabling_reports_required_dependency_missing_from_the_library() {
+        let temp = TempDir::new("missing-dependency");
+        let manager = temp.0.join("LMManager");
+        let downloads = manager.join("Downloads");
+        fs::create_dir_all(&downloads).expect("create downloads");
+        let dependent_manifest = r#"{
+            "Name": "Needs Missing Mod",
+            "Author": "Test Author",
+            "Version": "1.0.0",
+            "UniqueID": "Example.NeedsMissing",
+            "EntryDll": "NeedsMissing.dll",
+            "Dependencies": [{"UniqueID": "Example.NotInstalled"}]
+        }"#;
+        write_archive(
+            &downloads.join("Dependent.zip"),
+            &[("Dependent/manifest.json", dependent_manifest)],
+        );
+        let mut library = ModLibrary::load(&manager).expect("load library");
+        library
+            .import_archive(&downloads.join("Dependent.zip"))
+            .expect("import dependent");
+        let game = fake_game(&temp);
+        let error = library
+            .enable_package(1, &game)
+            .expect_err("missing prerequisite must block enabling");
+        assert!(error.contains("未安装或未导入"));
+        assert!(error.contains("Example.NotInstalled"));
+        assert!(!library.store.packages[0].enabled);
+        assert!(!game.join("Mods").join("Dependent").exists());
+    }
+
+    #[test]
     fn package_must_be_disabled_before_removal_and_download_is_kept() {
         let (temp, manager, archive, mut library) = demo_library("remove");
         library.import_archive(&archive).expect("import archive");
@@ -2709,10 +3008,19 @@ mod tests {
                 ("BetterJunimos/BetterJunimos/manifest.json", &main_manifest),
             ],
         );
+        let framework_archive = temp.0.join("ContentPatcher.zip");
+        let framework_manifest = manifest("Content Patcher", "Pathoschild.ContentPatcher", "2.9.1");
+        write_archive(
+            &framework_archive,
+            &[("ContentPatcher/manifest.json", &framework_manifest)],
+        );
         let manager = temp.0.join("LMManager");
         fs::create_dir_all(manager.join("Downloads")).expect("create downloads");
         let mut library = ModLibrary::load(&manager).expect("load library");
         library.import_archive(&archive).expect("import bundle");
+        library
+            .import_archive(&framework_archive)
+            .expect("import framework");
         let package = &library.store.packages[0];
         assert_eq!(package.components.len(), 2);
         assert_eq!(
@@ -2724,6 +3032,13 @@ mod tests {
         assert_eq!(package.author, "Test Author");
 
         let game = fake_game(&temp);
+        let error = library
+            .enable_package(1, &game)
+            .expect_err("content pack component requires Content Patcher");
+        assert!(error.contains("Pathoschild.ContentPatcher"));
+        library
+            .enable_package(2, &game)
+            .expect("enable Content Patcher");
         library.enable_package(1, &game).expect("enable bundle");
         let game_mods = game.join("Mods");
         assert!(is_directory_link(&game_mods.join("BetterJunimos")));

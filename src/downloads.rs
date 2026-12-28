@@ -25,6 +25,7 @@ use crate::{
     browse::small_button,
     config,
     icons::{self, NavIcon},
+    mods::ModManager,
     nxm::{self, NxmLink},
     theme,
 };
@@ -248,11 +249,18 @@ impl DownloadManager {
         received
     }
 
-    pub fn show(&mut self, ui: &mut Ui, rect: Rect, key: Option<&str>) -> bool {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        key: Option<&str>,
+        imports: &mut ModManager,
+    ) -> bool {
         if self.handler.is_none() {
             self.handler = Some(nxm::current_handler());
         }
         let handler = self.handler.clone().unwrap_or_default();
+        let pending_first = imports.has_pending_imports();
         paint_background(ui, rect);
 
         let compact = rect.height() < 660.0 || rect.width() < 720.0;
@@ -299,6 +307,10 @@ impl DownloadManager {
                         }
                         protocol_card(ui, &handler, compact, &mut action);
                         ui.add_space(16.0);
+                        if pending_first {
+                            imports.show_pending_imports(ui, compact);
+                            ui.add_space(16.0);
+                        }
                         tasks_header(ui, self.tasks.len(), &mut action);
                         ui.add_space(10.0);
                         if self.tasks.is_empty() {
@@ -309,7 +321,11 @@ impl DownloadManager {
                                 ui.add_space(12.0);
                             }
                         }
-                        ui.add_space(4.0);
+                        if !pending_first {
+                            ui.add_space(18.0);
+                            imports.show_pending_imports(ui, compact);
+                            ui.add_space(6.0);
+                        }
                     });
             },
         );
@@ -1670,10 +1686,11 @@ mod tests {
     fn run_download_frame(
         ctx: &egui::Context,
         manager: &mut DownloadManager,
+        imports: &mut ModManager,
         key: Option<&str>,
     ) -> Vec<String> {
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120.0, 720.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120.0, 1200.0))),
             events: Vec::<Event>::new(),
             ..Default::default()
         };
@@ -1681,7 +1698,7 @@ mod tests {
             egui::CentralPanel::default()
                 .frame(Frame::NONE.fill(theme::CONTENT_BG))
                 .show(ui, |ui| {
-                    let _ = manager.show(ui, ui.max_rect(), key);
+                    let _ = manager.show(ui, ui.max_rect(), key, imports);
                 });
         });
         let mut texts = Vec::new();
@@ -1690,6 +1707,33 @@ mod tests {
         }
         output.drop_without_applying_deltas();
         texts
+    }
+
+    fn pending_mod_manager(label: &str) -> (TempDir, ModManager) {
+        let temp = TempDir::new(label);
+        let manager_root = temp.0.join("LMManager");
+        let downloads = manager_root.join("Downloads");
+        fs::create_dir_all(&downloads).expect("create downloads directory");
+        let archive = downloads.join("Downloaded Demo-1.zip");
+        let file = File::create(&archive).expect("create pending mod archive");
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        writer
+            .start_file("DownloadedDemo/manifest.json", options)
+            .expect("write pending manifest");
+        write!(
+            writer,
+            r#"{{"Name":"Downloaded Demo","Author":"Test Author","Version":"1.0.0","UniqueID":"Example.DownloadedDemo"}}"#
+        )
+        .expect("write manifest data");
+        writer
+            .start_file("DownloadedDemo/Mod.dll", options)
+            .expect("write placeholder DLL");
+        writer.write_all(b"fake dll").expect("write DLL data");
+        writer.finish().expect("finish pending archive");
+        let imports = ModManager::from_root(manager_root);
+        (temp, imports)
     }
 
     fn collect_texts(shape: &egui::Shape, texts: &mut Vec<String>) {
@@ -1849,7 +1893,8 @@ mod tests {
             handler: Some(fake_handler(false)),
             ..DownloadManager::default()
         };
-        let texts = run_download_frame(&ctx, &mut manager, Some("test-key"));
+        let (_temp, mut imports) = pending_mod_manager("download-ui");
+        let texts = run_download_frame(&ctx, &mut manager, &mut imports, Some("test-key"));
         for expected in [
             "Nexus 一键下载",
             "Mod manager download",
@@ -1859,6 +1904,9 @@ mod tests {
             "下载任务",
             "共 0 个",
             "还没有下载任务",
+            "待导入的下载",
+            "Downloaded Demo-1.zip",
+            "导入全部",
         ] {
             assert!(
                 texts
@@ -1879,12 +1927,16 @@ mod tests {
             ctx.read_response(Id::unique(GO_SETTINGS_BUTTON_ID))
                 .is_none()
         );
+        assert!(
+            ctx.read_response(Id::unique(("mods_import", "Downloaded Demo-1.zip")))
+                .is_some()
+        );
 
         let mut manager = DownloadManager {
             handler: Some(fake_handler(false)),
             ..DownloadManager::default()
         };
-        let texts = run_download_frame(&ctx, &mut manager, None);
+        let texts = run_download_frame(&ctx, &mut manager, &mut imports, None);
         assert!(texts.iter().any(|text| {
             text.contains("尚未配置 Nexus API Key") && text.contains("下载任务")
         }));
@@ -1915,7 +1967,8 @@ mod tests {
             final_path: None,
             cancel: None,
         });
-        let texts = run_download_frame(&ctx, &mut manager, Some("test-key"));
+        let (_temp, mut imports) = pending_mod_manager("download-task-ui");
+        let texts = run_download_frame(&ctx, &mut manager, &mut imports, Some("test-key"));
         for expected in ["Content Patcher 2.9.1", "下载中", "取消下载", "共 1 个"] {
             assert!(
                 texts

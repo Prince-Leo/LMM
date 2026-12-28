@@ -1566,7 +1566,10 @@ impl LmmApp {
                     Page::Settings => self.settings(ui, rect),
                     Page::Download => {
                         let key = self.nexus_key.saved_key().map(str::to_owned);
-                        if self.downloads.show(ui, rect, key.as_deref()) {
+                        if self
+                            .downloads
+                            .show(ui, rect, key.as_deref(), &mut self.mods)
+                        {
                             self.current = Page::Settings;
                             ui.ctx().request_repaint();
                         }
@@ -2139,10 +2142,12 @@ mod tests {
 
     #[test]
     fn download_page_shows_nexus_one_click_download_setup() {
+        let temp = TempDir::new("download-page-app");
         let ctx = egui::Context::default();
         theme::configure(&ctx);
         let mut app = LmmApp {
             current: Page::Download,
+            mods: ModManager::from_root(temp.0.join("LMManager")),
             ..LmmApp::default()
         };
         let texts = run_frame(&ctx, &mut app, Vec::new(), 0.0);

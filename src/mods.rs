@@ -1299,6 +1299,7 @@ pub struct ModManager {
     candidate_error: Option<String>,
     candidates: Vec<PendingArchive>,
     notice: Option<(String, Color32)>,
+    pending_notice: Option<(String, Color32)>,
     covers: ModCoverCache,
 }
 
@@ -1363,7 +1364,6 @@ impl ModManager {
 
     pub fn show(&mut self, ui: &mut Ui, rect: Rect, game_dir: &Path, key: Option<&str>) {
         self.ensure_loaded();
-        self.refresh_candidates();
         self.covers.set_key(key);
         self.covers.poll(ui.ctx());
         if let Some(library) = self.library.as_ref() {
@@ -1427,10 +1427,6 @@ impl ModManager {
                             return;
                         };
                         library_overview(ui, library, &game_mods, compact, &mut action);
-                        if let Some(error) = &self.candidate_error {
-                            ui.add_space(8.0);
-                            status_line(ui, error, theme::DANGER);
-                        }
                         ui.add_space(16.0);
                         library_section(
                             ui,
@@ -1440,8 +1436,6 @@ impl ModManager {
                             compact,
                             &mut action,
                         );
-                        ui.add_space(18.0);
-                        candidates_section(ui, &self.candidates, compact, &mut action);
                         ui.add_space(6.0);
                     });
             },
@@ -1450,6 +1444,49 @@ impl ModManager {
         if action != ModAction::None {
             self.handle_action(action, game_dir);
         }
+    }
+
+    /// 下载页的“待导入的下载”区域。导入结果与提示只属于下载页。
+    pub fn show_pending_imports(&mut self, ui: &mut Ui, compact: bool) {
+        self.ensure_loaded();
+        self.refresh_candidates();
+        if let Some((notice, color)) = &self.pending_notice {
+            status_line(ui, notice, *color);
+            ui.add_space(10.0);
+        }
+        if let Some(error) = &self.candidate_error {
+            status_line(ui, error, theme::DANGER);
+            ui.add_space(10.0);
+        }
+        if let Some(error) = &self.load_error {
+            error_card(ui, error, compact);
+            return;
+        }
+        if self.library.is_none() {
+            return;
+        }
+        let mut action = ModAction::None;
+        candidates_section(ui, &self.candidates, compact, &mut action);
+        match action {
+            ModAction::Import(path) => self.import_paths(&[path], false),
+            ModAction::ImportAll => {
+                let paths: Vec<PathBuf> = self
+                    .candidates
+                    .iter()
+                    .map(|candidate| candidate.path.clone())
+                    .collect();
+                self.import_paths(&paths, true);
+            }
+            _ => {}
+        }
+        self.refresh_candidates();
+    }
+
+    /// 有待导入压缩包时下载页会把导入区放到更靠上的位置。
+    pub fn has_pending_imports(&mut self) -> bool {
+        self.ensure_loaded();
+        self.refresh_candidates();
+        !self.candidates.is_empty()
     }
 
     fn handle_action(&mut self, action: ModAction, game_dir: &Path) {
@@ -1572,14 +1609,14 @@ impl ModManager {
         }
         if failures.is_empty() {
             if imported == 0 {
-                self.notice = Some(("没有可导入的模组压缩包。".to_owned(), theme::WARNING));
+                self.pending_notice = Some(("没有可导入的模组压缩包。".to_owned(), theme::WARNING));
             } else if all {
-                self.notice = Some((
+                self.pending_notice = Some((
                     format!("已把 {imported} 个模组包导入模组库。"),
                     theme::SUCCESS,
                 ));
             } else {
-                self.notice = Some((
+                self.pending_notice = Some((
                     format!("已把“{}”导入模组库。", imported_names.join("、")),
                     theme::SUCCESS,
                 ));
@@ -1594,7 +1631,7 @@ impl ModManager {
             } else {
                 format!("导入失败：{}", failures.join("；"))
             };
-            self.notice = Some((summary, theme::DANGER));
+            self.pending_notice = Some((summary, theme::DANGER));
         }
     }
 }
@@ -1840,7 +1877,7 @@ fn library_section(
             ui.add(
                 Label::new(
                     RichText::new(
-                        "在下方导入下载文件夹中的模组压缩包，再打开卡片上的开关即可部署到游戏。下载页下载的文件会先留在 Downloads，不会自动安装。",
+                        "请先到“下载”页导入下载文件夹中的模组压缩包，再回到这里打开卡片上的开关即可部署到游戏。下载的文件会先留在 Downloads，不会自动安装。",
                     )
                     .font(theme::regular(13.0))
                     .color(theme::TEXT_SECONDARY),
@@ -2277,7 +2314,7 @@ fn candidates_section(
         ui.add(
             Label::new(
                 RichText::new(
-                    "导入只会把压缩包解压到模组库，不会修改游戏 Mods。导入后打开卡片上的开关即可。",
+                    "导入只会把压缩包解压到模组库，不会修改游戏 Mods。导入后到“管理”页打开卡片上的开关即可。",
                 )
                 .font(theme::regular(12.5))
                 .color(theme::TEXT_SECONDARY),
@@ -2675,7 +2712,7 @@ mod tests {
     }
 
     #[test]
-    fn manage_page_lists_library_entries_and_remaining_downloads() {
+    fn manage_page_lists_library_entries_without_import_panel() {
         let (temp, manager_root, archive, mut library) = demo_library("manage-ui");
         library.import_archive(&archive).expect("import first mod");
         let second = manager_root.join("Downloads").join("Second Mod-2.zip");
@@ -2692,9 +2729,6 @@ mod tests {
             "Demo Mod",
             "模组开关",
             "暂无封面",
-            "待导入的下载",
-            "Second Mod-2.zip",
-            "导入全部",
         ] {
             assert!(
                 texts
@@ -2705,6 +2739,11 @@ mod tests {
         }
         assert!(!texts.iter().any(|text| {
             text.contains("已启用") || text.contains("未启用") || text.contains("停用")
+        }));
+        assert!(!texts.iter().any(|text| {
+            text.contains("待导入的下载")
+                || text.contains("Second Mod-2.zip")
+                || text.contains("导入全部")
         }));
         assert!(ctx.read_response(Id::unique(("mods_toggle", 1))).is_some());
         assert!(
@@ -2722,7 +2761,7 @@ mod tests {
         assert!(ctx.read_response(Id::unique(("mods_remove", 1))).is_some());
         assert!(
             ctx.read_response(Id::unique(("mods_import", "Second Mod-2.zip")))
-                .is_some()
+                .is_none()
         );
     }
 }

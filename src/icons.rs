@@ -10,6 +10,7 @@ use eframe::egui::{
 pub enum NavIcon {
     Home,
     Manage,
+    Localize,
     Tour,
     Download,
     About,
@@ -118,6 +119,18 @@ pub fn paint_nav_icon(
                     StrokeKind::Middle,
                 );
             }
+        }
+        NavIcon::Localize => {
+            painter.circle_stroke(center, 9.0, stroke);
+            line(&[(-8.8, 0.0), (8.8, 0.0)]);
+            line(&[
+                (0.0, -8.8),
+                (-4.0, -4.6),
+                (-4.4, 0.0),
+                (-4.0, 4.6),
+                (0.0, 8.8),
+            ]);
+            line(&[(0.0, -8.8), (4.0, -4.6), (4.4, 0.0), (4.0, 4.6), (0.0, 8.8)]);
         }
         NavIcon::Tour => {
             painter.circle_stroke(center, 9.2, stroke);

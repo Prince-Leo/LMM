@@ -1,0 +1,2970 @@
+use std::{
+    fmt, fs,
+    path::{Path, PathBuf},
+    process,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, Receiver, Sender, TryRecvError},
+    },
+    thread,
+    time::Duration,
+};
+
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, Frame, Id, Label, Layout, Margin, Rect, RichText,
+    ScrollArea, Stroke, TextEdit, TextWrapMode, Ui, UiBuilder, pos2, vec2,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use url::Url;
+
+use crate::{
+    app::{ButtonKind, action_button, pill_badge, settings_card_frame},
+    browse::small_button,
+    config,
+    icons::{self, NavIcon},
+    mods::{ModManager, strip_jsonc},
+    theme,
+};
+
+const AI_CONFIG_FILE: &str = "ai_config.json";
+const AI_PROVIDER_OPENAI_BUTTON_ID: &str = "ai_provider_openai_button";
+const AI_PROVIDER_ANTHROPIC_BUTTON_ID: &str = "ai_provider_anthropic_button";
+const AI_BASE_URL_INPUT_ID: &str = "ai_base_url_input";
+const AI_MODEL_INPUT_ID: &str = "ai_model_input";
+const AI_KEY_INPUT_ID: &str = "ai_api_key_input";
+const AI_SAVE_BUTTON_ID: &str = "ai_settings_save_button";
+const AI_CLEAR_BUTTON_ID: &str = "ai_settings_clear_button";
+const LOCALIZE_SCAN_BUTTON_ID: &str = "localize_scan_button";
+const LOCALIZE_CANCEL_BUTTON_ID: &str = "localize_cancel_button";
+const LOCALIZE_GO_SETTINGS_BUTTON_ID: &str = "localize_go_settings_button";
+
+const MAX_BATCH_ENTRIES: usize = 30;
+const MAX_BATCH_CHARS: usize = 4000;
+const ANTHROPIC_MAX_TOKENS: u32 = 4096;
+const AI_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const AI_TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
+const AI_READ_TIMEOUT: Duration = Duration::from_secs(90);
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+fn next_temp_id() -> u64 {
+    NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// 保存 AI 接口配置时选择的协议。两种协议都只要求用户填写兼容的 Base URL。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+enum AiProvider {
+    #[default]
+    OpenAi,
+    Anthropic,
+}
+
+impl AiProvider {
+    fn label(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OpenAI 兼容",
+            Self::Anthropic => "Anthropic 兼容",
+        }
+    }
+
+    fn default_base_url(self) -> &'static str {
+        match self {
+            Self::OpenAi => "https://api.openai.com/v1",
+            Self::Anthropic => "https://api.anthropic.com",
+        }
+    }
+
+    fn model_hint(self) -> &'static str {
+        match self {
+            Self::OpenAi => "例如 gpt-4o-mini 或 deepseek-chat",
+            Self::Anthropic => "例如 claude-sonnet-4-5",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AiConfig {
+    #[serde(default)]
+    provider: AiProvider,
+    base_url: String,
+    model: String,
+    api_key: String,
+}
+
+impl fmt::Debug for AiConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AiConfig")
+            .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &"<redacted>")
+            .finish()
+    }
+}
+
+impl AiConfig {
+    fn normalized(mut self) -> Self {
+        self.base_url = self.base_url.trim().trim_end_matches('/').to_owned();
+        self.model = self.model.trim().to_owned();
+        self.api_key = clean_secret(&self.api_key);
+        self
+    }
+
+    fn endpoint(&self) -> Result<String, String> {
+        let base = self.base_url.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return Err("请填写 AI 接口地址。".to_owned());
+        }
+        let parsed =
+            Url::parse(base).map_err(|_| "AI 接口地址不是有效的 URL，请检查格式。".to_owned())?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err("AI 接口地址必须以 http:// 或 https:// 开头并包含主机名。".to_owned());
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err("AI 接口地址不要包含查询参数或 # 片段。".to_owned());
+        }
+        let path = parsed.path().trim_end_matches('/');
+        Ok(match self.provider {
+            AiProvider::OpenAi if base.ends_with("/chat/completions") => base.to_owned(),
+            AiProvider::OpenAi if path.is_empty() => format!("{base}/v1/chat/completions"),
+            AiProvider::OpenAi => format!("{base}/chat/completions"),
+            AiProvider::Anthropic if base.ends_with("/v1/messages") => base.to_owned(),
+            AiProvider::Anthropic if base.ends_with("/v1") => format!("{base}/messages"),
+            AiProvider::Anthropic => format!("{base}/v1/messages"),
+        })
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        self.endpoint()?;
+        if self.model.trim().is_empty() {
+            return Err("请填写模型名称。".to_owned());
+        }
+        if self.api_key.trim().is_empty() {
+            return Err("请填写 API Key。".to_owned());
+        }
+        Ok(())
+    }
+}
+
+fn clean_secret(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed[1..trimmed.len() - 1].trim().to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn ai_config_path() -> Option<PathBuf> {
+    config::manager_file(AI_CONFIG_FILE)
+}
+
+fn load_ai_config_from(path: &Path) -> Result<Option<AiConfig>, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("无法读取 AI 配置文件：{error}")),
+    };
+    let config: AiConfig =
+        serde_json::from_str(&text).map_err(|error| format!("无法解析 AI 配置文件：{error}"))?;
+    let config = config.normalized();
+    config.validate()?;
+    Ok(Some(config))
+}
+
+fn write_ai_config_to(path: &Path, config: &AiConfig) -> Result<(), String> {
+    let config = config.clone().normalized();
+    config.validate()?;
+    let mut data = serde_json::to_vec_pretty(&config)
+        .map_err(|error| format!("无法生成 AI 配置文件：{error}"))?;
+    data.push(b'\n');
+    atomic_write(path, &data, true)
+}
+
+fn clear_ai_config_at(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("无法清除 AI 配置：{error}")),
+    }
+}
+
+fn atomic_write(path: &Path, data: &[u8], private: bool) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "无法确定配置文件的保存目录。".to_owned())?;
+    fs::create_dir_all(parent).map_err(|error| format!("无法创建保存目录：{error}"))?;
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "data".to_owned());
+    let temp = parent.join(format!(
+        ".{file_name}.lmm-tmp-{}-{}",
+        process::id(),
+        next_temp_id()
+    ));
+    fs::write(&temp, data).map_err(|error| format!("无法写入临时文件：{error}"))?;
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = fs::Permissions::from_mode(0o600);
+        if let Err(error) = fs::set_permissions(&temp, permissions) {
+            let _ = fs::remove_file(&temp);
+            return Err(format!("无法设置配置文件权限：{error}"));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("无法保存 {}：{error}", path.display()));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AiSettingsAction {
+    None,
+    SelectProvider(AiProvider),
+    Save,
+    Clear,
+}
+
+pub(crate) struct AiSettings {
+    saved: Option<AiConfig>,
+    provider: AiProvider,
+    base_url: String,
+    model: String,
+    api_key_input: String,
+    error: Option<String>,
+    notice: Option<String>,
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        Self {
+            saved: None,
+            provider: AiProvider::OpenAi,
+            base_url: AiProvider::OpenAi.default_base_url().to_owned(),
+            model: String::new(),
+            api_key_input: String::new(),
+            error: None,
+            notice: None,
+        }
+    }
+}
+
+impl AiSettings {
+    pub(crate) fn load_from_disk() -> Self {
+        let mut settings = Self::default();
+        let Some(path) = ai_config_path() else {
+            settings.error = Some("无法定位当前用户的配置目录。".to_owned());
+            return settings;
+        };
+        match load_ai_config_from(&path) {
+            Ok(Some(config)) => settings.set_saved(config),
+            Ok(None) => {}
+            Err(error) => settings.error = Some(error),
+        }
+        settings
+    }
+
+    pub(crate) fn saved_config(&self) -> Option<AiConfig> {
+        self.saved.clone()
+    }
+
+    fn set_saved(&mut self, config: AiConfig) {
+        let config = config.normalized();
+        self.provider = config.provider;
+        self.base_url = config.base_url.clone();
+        self.model = config.model.clone();
+        self.api_key_input = config.api_key.clone();
+        self.saved = Some(config);
+    }
+
+    fn clear_fields(&mut self) {
+        self.provider = AiProvider::OpenAi;
+        self.base_url = self.provider.default_base_url().to_owned();
+        self.model.clear();
+        self.api_key_input.clear();
+        self.error = None;
+        self.notice = None;
+    }
+
+    pub(crate) fn show(&mut self, ui: &mut Ui, compact: bool) {
+        let saved = self.saved.is_some();
+        let badge = if saved {
+            (
+                "已配置",
+                theme::SUCCESS,
+                Color32::from_rgb(232, 247, 241),
+                Color32::from_rgb(34, 166, 123),
+            )
+        } else {
+            (
+                "未配置",
+                Color32::from_rgb(166, 98, 18),
+                Color32::from_rgb(255, 243, 224),
+                Color32::from_rgb(221, 152, 58),
+            )
+        };
+        let caption = if saved {
+            "已保存 AI 翻译接口，可在“汉化”页补全缺失的中文译文。"
+        } else {
+            "尚未配置。填写并保存后，才能在“汉化”页调用 AI。"
+        };
+        let mut action = AiSettingsAction::None;
+        let mut changed = false;
+
+        settings_card_frame(compact).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(42.0, 42.0), egui::Sense::hover());
+                let painter = ui.painter();
+                painter.rect_filled(
+                    icon_rect,
+                    CornerRadius::same(12),
+                    Color32::from_rgb(240, 238, 255),
+                );
+                icons::paint_nav_icon(
+                    painter,
+                    NavIcon::Localize,
+                    icon_rect.center(),
+                    theme::ACCENT,
+                    false,
+                );
+                ui.add_space(2.0);
+                ui.vertical(|ui| {
+                    ui.add_space(1.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("AI 翻译接口")
+                                .font(theme::bold(18.0))
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        let (label, foreground, background, dot) = badge;
+                        pill_badge(ui, label, foreground, background, dot);
+                    });
+                    ui.add_space(2.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new(caption)
+                                .font(theme::regular(12.5))
+                                .color(theme::TEXT_SECONDARY),
+                        )
+                        .wrap_mode(TextWrapMode::Wrap),
+                    );
+                });
+            });
+
+            ui.add_space(if compact { 12.0 } else { 16.0 });
+            ui.label(
+                RichText::new("接口类型")
+                    .font(theme::bold(13.0))
+                    .color(theme::TEXT_SECONDARY),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let openai_selected = self.provider == AiProvider::OpenAi;
+                if action_button(
+                    ui,
+                    Id::unique(AI_PROVIDER_OPENAI_BUTTON_ID),
+                    AiProvider::OpenAi.label(),
+                    if openai_selected {
+                        ButtonKind::Primary
+                    } else {
+                        ButtonKind::Secondary
+                    },
+                    true,
+                ) {
+                    action = AiSettingsAction::SelectProvider(AiProvider::OpenAi);
+                }
+                let anthropic_selected = self.provider == AiProvider::Anthropic;
+                if action_button(
+                    ui,
+                    Id::unique(AI_PROVIDER_ANTHROPIC_BUTTON_ID),
+                    AiProvider::Anthropic.label(),
+                    if anthropic_selected {
+                        ButtonKind::Primary
+                    } else {
+                        ButtonKind::Secondary
+                    },
+                    true,
+                ) {
+                    action = AiSettingsAction::SelectProvider(AiProvider::Anthropic);
+                }
+            });
+
+            ui.add_space(if compact { 10.0 } else { 14.0 });
+            changed |= ai_text_field(
+                ui,
+                Id::unique(AI_BASE_URL_INPUT_ID),
+                "接口地址（Base URL）",
+                &mut self.base_url,
+                self.provider.default_base_url(),
+                false,
+                2048,
+            );
+            let endpoint_preview = AiConfig {
+                provider: self.provider,
+                base_url: self.base_url.clone(),
+                model: String::new(),
+                api_key: String::new(),
+            }
+            .endpoint();
+            ui.add_space(5.0);
+            match endpoint_preview {
+                Ok(endpoint) => {
+                    ui.add(
+                        Label::new(
+                            RichText::new(format!("实际请求：{endpoint}"))
+                                .font(theme::regular(12.0))
+                                .color(theme::TEXT_MUTED),
+                        )
+                        .wrap_mode(TextWrapMode::Wrap),
+                    );
+                }
+                Err(error) => {
+                    ui.add(
+                        Label::new(
+                            RichText::new(error)
+                                .font(theme::regular(12.0))
+                                .color(theme::DANGER),
+                        )
+                        .wrap_mode(TextWrapMode::Wrap),
+                    );
+                }
+            }
+            ui.add_space(if compact { 10.0 } else { 14.0 });
+            changed |= ai_text_field(
+                ui,
+                Id::unique(AI_MODEL_INPUT_ID),
+                "模型名称",
+                &mut self.model,
+                self.provider.model_hint(),
+                false,
+                256,
+            );
+            ui.add_space(if compact { 10.0 } else { 14.0 });
+            changed |= ai_text_field(
+                ui,
+                Id::unique(AI_KEY_INPUT_ID),
+                "API Key",
+                &mut self.api_key_input,
+                "粘贴所选接口的 API Key",
+                true,
+                2048,
+            );
+
+            ui.add_space(9.0);
+            ui.add(
+                Label::new(
+                    RichText::new(
+                        "OpenAI 兼容接口使用 Bearer 鉴权并请求 /chat/completions；Anthropic 兼容接口使用 x-api-key 与 anthropic-version 并请求 /v1/messages。Base URL 通常填写到 /v1 或服务商给出的版本前缀；也可直接填写完整接口地址。",
+                    )
+                    .font(theme::regular(12.5))
+                    .color(theme::TEXT_MUTED),
+                )
+                .wrap_mode(TextWrapMode::Wrap),
+            );
+            ui.add_space(6.0);
+            ui.add(
+                Label::new(
+                    RichText::new(
+                        "此配置用于“汉化”页：只发送 default.json 中缺失的条目，不会发送模组文件或已有译文。配置保存在 LMManager\\ai_config.json，API Key 仅保存在本机文件中。",
+                    )
+                    .font(theme::regular(12.5))
+                    .color(theme::TEXT_MUTED),
+                )
+                .wrap_mode(TextWrapMode::Wrap),
+            );
+
+            if changed {
+                self.error = None;
+                self.notice = None;
+            }
+            if let Some(error) = &self.error {
+                ui.add_space(9.0);
+                status_line(ui, error, theme::DANGER);
+            }
+            if let Some(notice) = &self.notice {
+                ui.add_space(9.0);
+                status_line(ui, notice, theme::SUCCESS);
+            }
+
+            ui.add_space(if compact { 12.0 } else { 14.0 });
+            let can_save = self.can_save();
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 42.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    if action_button(
+                        ui,
+                        Id::unique(AI_SAVE_BUTTON_ID),
+                        "保存 AI 配置",
+                        ButtonKind::Primary,
+                        can_save,
+                    ) {
+                        action = AiSettingsAction::Save;
+                    }
+                    if saved
+                        && action_button(
+                            ui,
+                            Id::unique(AI_CLEAR_BUTTON_ID),
+                            "清除配置",
+                            ButtonKind::Secondary,
+                            true,
+                        )
+                    {
+                        action = AiSettingsAction::Clear;
+                    }
+                },
+            );
+        });
+
+        match action {
+            AiSettingsAction::SelectProvider(provider) => {
+                let previous_default = self.provider.default_base_url();
+                if self.base_url.trim().is_empty()
+                    || self.base_url.trim().trim_end_matches('/') == previous_default
+                {
+                    self.base_url = provider.default_base_url().to_owned();
+                }
+                self.provider = provider;
+                self.error = None;
+                self.notice = None;
+            }
+            AiSettingsAction::Save => self.save_from_fields(),
+            AiSettingsAction::Clear => self.clear_config(),
+            AiSettingsAction::None => {}
+        }
+    }
+
+    fn can_save(&self) -> bool {
+        !self.base_url.trim().is_empty()
+            && !self.model.trim().is_empty()
+            && !clean_secret(&self.api_key_input).is_empty()
+    }
+
+    fn save_from_fields(&mut self) {
+        let config = AiConfig {
+            provider: self.provider,
+            base_url: self.base_url.clone(),
+            model: self.model.clone(),
+            api_key: self.api_key_input.clone(),
+        }
+        .normalized();
+        if let Err(error) = config.validate() {
+            self.error = Some(error);
+            self.notice = None;
+            return;
+        }
+        let Some(path) = ai_config_path() else {
+            self.error = Some("无法定位当前用户的配置目录。".to_owned());
+            self.notice = None;
+            return;
+        };
+        match write_ai_config_to(&path, &config) {
+            Ok(()) => {
+                self.set_saved(config);
+                self.error = None;
+                self.notice = Some("AI 配置已保存，可在“汉化”页使用。".to_owned());
+            }
+            Err(error) => {
+                self.error = Some(error);
+                self.notice = None;
+            }
+        }
+    }
+
+    fn clear_config(&mut self) {
+        let Some(path) = ai_config_path() else {
+            self.error = Some("无法定位当前用户的配置目录。".to_owned());
+            self.notice = None;
+            return;
+        };
+        match clear_ai_config_at(&path) {
+            Ok(()) => {
+                self.saved = None;
+                self.clear_fields();
+                self.notice = Some("已清除 AI 翻译接口配置。".to_owned());
+            }
+            Err(error) => {
+                self.error = Some(error);
+                self.notice = None;
+            }
+        }
+    }
+}
+
+fn ai_text_field(
+    ui: &mut Ui,
+    id: Id,
+    label: &str,
+    value: &mut String,
+    hint: &str,
+    password: bool,
+    limit: usize,
+) -> bool {
+    ui.label(
+        RichText::new(label)
+            .font(theme::bold(13.0))
+            .color(theme::TEXT_SECONDARY),
+    );
+    ui.add_space(6.0);
+    let focused = ui.memory(|memory| memory.has_focus(id));
+    let mut changed = false;
+    Frame::new()
+        .fill(if focused {
+            theme::CARD_BG
+        } else {
+            theme::FIELD_BG
+        })
+        .stroke(Stroke::new(
+            if focused { 1.5 } else { 1.0 },
+            if focused {
+                theme::ACCENT
+            } else {
+                theme::FIELD_BORDER
+            },
+        ))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(14, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let response = ui.add(
+                TextEdit::singleline(value)
+                    .id(id)
+                    .password(password)
+                    .frame(Frame::NONE)
+                    .font(theme::regular(14.0))
+                    .text_color(theme::TEXT_PRIMARY)
+                    .hint_text(
+                        RichText::new(hint)
+                            .font(theme::regular(14.0))
+                            .color(theme::TEXT_MUTED),
+                    )
+                    .margin(Margin::ZERO)
+                    .desired_width(f32::INFINITY)
+                    .char_limit(limit),
+            );
+            changed = response.changed();
+        });
+    changed
+}
+
+fn http_agent() -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    ureq::Agent::config_builder()
+        .tls_config(tls)
+        .http_status_as_error(false)
+        .timeout_global(Some(AI_TOTAL_TIMEOUT))
+        .timeout_connect(Some(AI_CONNECT_TIMEOUT))
+        .timeout_per_read(Some(AI_READ_TIMEOUT))
+        .user_agent("LMM/0.1.0 (Stardew Valley mod manager)")
+        .build()
+        .into()
+}
+
+fn send_ai_message(config: &AiConfig, system: &str, user: &str) -> Result<String, String> {
+    let endpoint = config.endpoint()?;
+    let body = match config.provider {
+        AiProvider::OpenAi => json!({
+            "model": config.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user}
+            ]
+        }),
+        AiProvider::Anthropic => json!({
+            "model": config.model,
+            "max_tokens": ANTHROPIC_MAX_TOKENS,
+            "system": system,
+            "messages": [{"role": "user", "content": user}]
+        }),
+    };
+    let agent = http_agent();
+    let request = agent
+        .post(&endpoint)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json");
+    let request = match config.provider {
+        AiProvider::OpenAi => request.header("Authorization", format!("Bearer {}", config.api_key)),
+        AiProvider::Anthropic => request
+            .header("x-api-key", config.api_key.as_str())
+            .header("anthropic-version", "2023-06-01"),
+    };
+    let mut response = request
+        .send(body.to_string().as_bytes())
+        .map_err(|error| format!("无法连接 AI 接口：{error}"))?;
+    let status = response.status().as_u16();
+    let response_text = response
+        .body_mut()
+        .with_config()
+        .limit(2 * 1024 * 1024)
+        .read_to_string()
+        .map_err(|error| format!("读取 AI 接口响应失败：{error}"))?;
+    if !(200..300).contains(&status) {
+        let detail = api_error_detail(&response_text);
+        return Err(if detail.is_empty() {
+            format!("AI 接口返回错误（HTTP {status}）。")
+        } else {
+            format!("AI 接口返回错误（HTTP {status}）：{detail}")
+        });
+    }
+    let value: Value = serde_json::from_str(&response_text)
+        .map_err(|error| format!("无法解析 AI 接口响应：{error}"))?;
+    match config.provider {
+        AiProvider::OpenAi => openai_response_text(&value),
+        AiProvider::Anthropic => anthropic_response_text(&value),
+    }
+}
+
+fn api_error_detail(body: &str) -> String {
+    let value = serde_json::from_str::<Value>(body).ok();
+    let message = value
+        .as_ref()
+        .and_then(|value| {
+            value
+                .pointer("/error/message")
+                .or_else(|| value.get("message"))
+                .and_then(Value::as_str)
+        })
+        .map(str::to_owned)
+        .unwrap_or_else(|| body.trim().to_owned());
+    let compact = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut short: String = compact.chars().take(260).collect();
+    if compact.chars().count() > 260 {
+        short.push('…');
+    }
+    short
+}
+
+fn openai_response_text(value: &Value) -> Result<String, String> {
+    let content = value
+        .pointer("/choices/0/message/content")
+        .ok_or_else(|| "AI 接口响应中没有 choices[0].message.content。".to_owned())?;
+    let text = match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    };
+    if text.trim().is_empty() {
+        return Err("AI 接口返回了空的译文内容。".to_owned());
+    }
+    Ok(text)
+}
+
+fn anthropic_response_text(value: &Value) -> Result<String, String> {
+    let blocks = value
+        .get("content")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "AI 接口响应中没有 content 数组。".to_owned())?;
+    let text = blocks
+        .iter()
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|block| block.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("");
+    if text.trim().is_empty() {
+        return Err("AI 接口返回了空的译文内容。".to_owned());
+    }
+    Ok(text)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LocalizationTarget {
+    pub(crate) package_id: u64,
+    pub(crate) package_name: String,
+    pub(crate) component_name: String,
+    pub(crate) unique_id: String,
+    pub(crate) enabled: bool,
+    pub(crate) i18n_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LocalizationKind {
+    Missing {
+        total: usize,
+    },
+    Incomplete {
+        total: usize,
+        present: usize,
+        missing: usize,
+    },
+    Complete {
+        total: usize,
+    },
+    NoDefault,
+    InvalidDefault(String),
+    InvalidTranslation(String),
+}
+
+impl LocalizationKind {
+    fn priority(&self) -> u8 {
+        match self {
+            Self::Missing { .. } => 0,
+            Self::Incomplete { .. } => 1,
+            Self::NoDefault | Self::InvalidDefault(_) | Self::InvalidTranslation(_) => 2,
+            Self::Complete { .. } => 3,
+        }
+    }
+
+    fn is_actionable(&self) -> bool {
+        matches!(self, Self::Missing { .. } | Self::Incomplete { .. })
+    }
+
+    fn missing_count(&self) -> usize {
+        match self {
+            Self::Missing { total } => *total,
+            Self::Incomplete { missing, .. } => *missing,
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LocalizationEntry {
+    target: LocalizationTarget,
+    kind: LocalizationKind,
+}
+
+#[derive(Debug, Clone)]
+struct StringLeaf {
+    path: Vec<String>,
+    text: String,
+}
+
+fn default_file(target: &LocalizationTarget) -> PathBuf {
+    target.i18n_dir.join("default.json")
+}
+
+fn chinese_file(target: &LocalizationTarget) -> PathBuf {
+    target.i18n_dir.join("zh.json")
+}
+
+fn read_json_file(path: &Path, label: &str) -> Result<Value, String> {
+    let text = fs::read_to_string(path).map_err(|error| format!("无法读取 {label}：{error}"))?;
+    let relaxed = relax_json_string_escapes(&strip_jsonc(&text));
+    serde_json::from_str(&relaxed).map_err(|error| format!("无法解析 {label}：{error}"))
+}
+
+/// SMAPI 通过 Newtonsoft.Json 读取翻译文件，部分模组会在字符串里写 `\'` 等
+/// 不属于严格 JSON 的转义。解析前去掉这些反斜杠，保留合法转义。
+fn relax_json_string_escapes(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    while let Some(character) = chars.next() {
+        if !in_string {
+            if character == '"' {
+                in_string = true;
+            }
+            output.push(character);
+            continue;
+        }
+        if character == '"' {
+            in_string = false;
+            output.push(character);
+            continue;
+        }
+        if character != '\\' {
+            output.push(character);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some(next @ ('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u')) => {
+                chars.next();
+                output.push('\\');
+                output.push(next);
+            }
+            Some(next) => {
+                chars.next();
+                output.push(next);
+            }
+            None => output.push('\\'),
+        }
+    }
+    output
+}
+
+fn flatten_string_leaves(value: &Value) -> Result<Vec<StringLeaf>, String> {
+    let Some(root) = value.as_object() else {
+        return Err("顶层必须是 JSON 对象。".to_owned());
+    };
+    let mut leaves = Vec::new();
+    let mut prefix = Vec::new();
+    visit_string_leaves(root, &mut prefix, &mut leaves);
+    Ok(leaves)
+}
+
+fn visit_string_leaves(
+    object: &Map<String, Value>,
+    prefix: &mut Vec<String>,
+    leaves: &mut Vec<StringLeaf>,
+) {
+    for (key, value) in object {
+        prefix.push(key.clone());
+        match value {
+            Value::String(text) if !text.trim().is_empty() => leaves.push(StringLeaf {
+                path: prefix.clone(),
+                text: text.clone(),
+            }),
+            Value::Object(child) => visit_string_leaves(child, prefix, leaves),
+            _ => {}
+        }
+        prefix.pop();
+    }
+}
+
+fn lookup<'a>(root: &'a Value, path: &[String]) -> Option<&'a Value> {
+    let mut current = root;
+    for key in path {
+        current = current.as_object()?.get(key)?;
+    }
+    Some(current)
+}
+
+fn lookup_translation<'a>(root: &'a Value, path: &[String]) -> Option<&'a str> {
+    lookup(root, path)
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+}
+
+fn missing_leaves(default: &Value, chinese: Option<&Value>) -> Result<Vec<StringLeaf>, String> {
+    let leaves = flatten_string_leaves(default)?;
+    Ok(match chinese {
+        Some(chinese) => leaves
+            .into_iter()
+            .filter(|leaf| lookup_translation(chinese, &leaf.path).is_none())
+            .collect(),
+        None => leaves,
+    })
+}
+
+fn inspect_target(target: &LocalizationTarget) -> LocalizationKind {
+    let default_path = default_file(target);
+    if !default_path.is_file() {
+        return LocalizationKind::NoDefault;
+    }
+    let default = match read_json_file(&default_path, "default.json") {
+        Ok(value) => value,
+        Err(error) => return LocalizationKind::InvalidDefault(error),
+    };
+    let default_leaves = match flatten_string_leaves(&default) {
+        Ok(leaves) => leaves,
+        Err(error) => {
+            return LocalizationKind::InvalidDefault(format!("default.json {error}"));
+        }
+    };
+    let total = default_leaves.len();
+    let chinese_path = chinese_file(target);
+    if !chinese_path.exists() {
+        return LocalizationKind::Missing { total };
+    }
+    let chinese = match read_json_file(&chinese_path, "zh.json") {
+        Ok(value) => value,
+        Err(error) => return LocalizationKind::InvalidTranslation(error),
+    };
+    if !chinese.is_object() {
+        return LocalizationKind::InvalidTranslation("zh.json 顶层必须是 JSON 对象。".to_owned());
+    }
+    let present = default_leaves
+        .iter()
+        .filter(|leaf| lookup_translation(&chinese, &leaf.path).is_some())
+        .count();
+    if present == total {
+        LocalizationKind::Complete { total }
+    } else {
+        LocalizationKind::Incomplete {
+            total,
+            present,
+            missing: total - present,
+        }
+    }
+}
+
+fn entry_from_target(target: LocalizationTarget) -> LocalizationEntry {
+    let kind = inspect_target(&target);
+    LocalizationEntry { target, kind }
+}
+
+fn sort_entries(entries: &mut [LocalizationEntry]) {
+    entries.sort_by(|left, right| {
+        left.kind
+            .priority()
+            .cmp(&right.kind.priority())
+            .then_with(|| {
+                left.target
+                    .package_name
+                    .to_lowercase()
+                    .cmp(&right.target.package_name.to_lowercase())
+            })
+            .then_with(|| {
+                left.target
+                    .component_name
+                    .to_lowercase()
+                    .cmp(&right.target.component_name.to_lowercase())
+            })
+            .then_with(|| left.target.i18n_dir.cmp(&right.target.i18n_dir))
+    });
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LocalizationSummary {
+    total: usize,
+    missing: usize,
+    incomplete: usize,
+    complete: usize,
+    unusable: usize,
+}
+
+fn summarize(entries: &[LocalizationEntry]) -> LocalizationSummary {
+    let mut summary = LocalizationSummary {
+        total: entries.len(),
+        missing: 0,
+        incomplete: 0,
+        complete: 0,
+        unusable: 0,
+    };
+    for entry in entries {
+        match &entry.kind {
+            LocalizationKind::Missing { .. } => summary.missing += 1,
+            LocalizationKind::Incomplete { .. } => summary.incomplete += 1,
+            LocalizationKind::Complete { .. } => summary.complete += 1,
+            LocalizationKind::NoDefault
+            | LocalizationKind::InvalidDefault(_)
+            | LocalizationKind::InvalidTranslation(_) => summary.unusable += 1,
+        }
+    }
+    summary
+}
+
+fn summary_text(entries: &[LocalizationEntry]) -> String {
+    let summary = summarize(entries);
+    if summary.total == 0 {
+        return "扫描完成，但模组库中没有找到带 i18n 的组件。".to_owned();
+    }
+    let mut parts = vec![format!("{} 个缺少 zh.json", summary.missing)];
+    if summary.incomplete > 0 {
+        parts.push(format!("{} 个不完整", summary.incomplete));
+    }
+    if summary.complete > 0 {
+        parts.push(format!("{} 个完整", summary.complete));
+    }
+    if summary.unusable > 0 {
+        parts.push(format!("{} 个无法检查", summary.unusable));
+    }
+    format!(
+        "发现 {} 个 i18n 目录：{}。",
+        summary.total,
+        parts.join("、")
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalizationAction {
+    None,
+    Scan,
+    Generate(usize),
+    Cancel,
+}
+
+#[derive(Debug, Clone)]
+struct LocalizationRun {
+    translated: usize,
+    cancelled: bool,
+}
+
+#[derive(Debug)]
+enum LocalizationEvent {
+    Progress { completed: usize, total: usize },
+    Finished(Result<LocalizationRun, String>),
+}
+
+struct LocalizationJob {
+    target: LocalizationTarget,
+    receiver: Receiver<LocalizationEvent>,
+    cancel: Arc<AtomicBool>,
+    completed: usize,
+    total: usize,
+    cancel_requested: bool,
+}
+
+#[derive(Debug, Clone)]
+struct LocalizationNote {
+    text: String,
+    color: Color32,
+}
+
+#[derive(Default)]
+pub(crate) struct LocalizationManager {
+    entries: Vec<LocalizationEntry>,
+    scanned: bool,
+    job: Option<LocalizationJob>,
+    notice: Option<LocalizationNote>,
+}
+
+impl LocalizationManager {
+    pub(crate) fn pump(&mut self, ctx: &egui::Context) {
+        if self.job.is_none() {
+            return;
+        }
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        if let Some(job) = &self.job {
+            loop {
+                match job.receiver.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for event in events {
+            match event {
+                LocalizationEvent::Progress { completed, total } => {
+                    if let Some(job) = &mut self.job {
+                        job.completed = completed;
+                        job.total = total;
+                    }
+                }
+                LocalizationEvent::Finished(result) => {
+                    self.finish_job(result);
+                }
+            }
+        }
+        if disconnected && self.job.is_some() {
+            self.finish_job(Err("AI 翻译任务意外中断，请重试。".to_owned()));
+        }
+        if self.job.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn finish_job(&mut self, result: Result<LocalizationRun, String>) {
+        let Some(job) = self.job.take() else {
+            return;
+        };
+        let completed = job.completed;
+        let target = job.target.clone();
+        self.refresh_entries();
+        let name = display_name(&target);
+        self.notice = Some(match result {
+            Ok(run) if run.cancelled => LocalizationNote {
+                text: if run.translated > 0 {
+                    format!(
+                        "已取消“{name}”的 AI 翻译，已保存此前完成的 {} 条译文。",
+                        run.translated
+                    )
+                } else {
+                    format!("已取消“{name}”的 AI 翻译，未写入新的译文。")
+                },
+                color: theme::WARNING,
+            },
+            Ok(run) => LocalizationNote {
+                text: if run.translated > 0 {
+                    format!(
+                        "已为“{name}”补齐 {} 条译文，zh.json 已保存。",
+                        run.translated
+                    )
+                } else {
+                    format!("“{name}”的 zh.json 已经完整，无需修改。")
+                },
+                color: theme::SUCCESS,
+            },
+            Err(error) => LocalizationNote {
+                text: if completed > 0 {
+                    format!(
+                        "“{name}”的汉化未完成：{error}。此前已保存 {completed} 条译文，可修正后重试。"
+                    )
+                } else {
+                    format!("“{name}”的汉化失败：{error}")
+                },
+                color: theme::DANGER,
+            },
+        });
+    }
+
+    fn refresh_entries(&mut self) {
+        for entry in &mut self.entries {
+            entry.kind = inspect_target(&entry.target);
+        }
+        sort_entries(&mut self.entries);
+    }
+
+    fn scan(&mut self, mods: &mut ModManager) {
+        if self.job.is_some() {
+            return;
+        }
+        match mods.localization_targets() {
+            Ok(targets) => {
+                self.entries = targets.into_iter().map(entry_from_target).collect();
+                sort_entries(&mut self.entries);
+                self.scanned = true;
+                self.notice = None;
+            }
+            Err(error) => {
+                self.notice = Some(LocalizationNote {
+                    text: format!("扫描模组库失败：{error}"),
+                    color: theme::DANGER,
+                });
+            }
+        }
+    }
+
+    fn start_translation(&mut self, index: usize, config: AiConfig) {
+        if self.job.is_some() {
+            return;
+        }
+        let Some(entry) = self.entries.get(index).cloned() else {
+            return;
+        };
+        if !entry.kind.is_actionable() {
+            return;
+        }
+        let total = entry.kind.missing_count();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = mpsc::channel();
+        let target = entry.target.clone();
+        self.notice = None;
+        self.job = Some(LocalizationJob {
+            target: target.clone(),
+            receiver,
+            cancel: cancel.clone(),
+            completed: 0,
+            total,
+            cancel_requested: false,
+        });
+        thread::spawn(move || {
+            let result = run_translation_job(&target, &config, &cancel, &sender, send_ai_message);
+            let _ = sender.send(LocalizationEvent::Finished(result));
+        });
+    }
+
+    fn cancel_job(&mut self) {
+        if let Some(job) = &mut self.job {
+            job.cancel_requested = true;
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn show(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        ai_config: Option<&AiConfig>,
+        mods: &mut ModManager,
+    ) -> bool {
+        self.pump(ui.ctx());
+        let compact = rect.height() < 660.0 || rect.width() < 720.0;
+        let side_padding = if rect.width() < 620.0 { 24.0 } else { 40.0 };
+        let top_padding = if compact { 24.0 } else { 40.0 };
+        let width = (rect.width() - side_padding * 2.0)
+            .clamp(360.0, 900.0)
+            .min(rect.width() - 24.0);
+        let container = Rect::from_min_size(
+            pos2(rect.center().x - width / 2.0, rect.top() + top_padding),
+            vec2(width, rect.height() - top_padding - 18.0),
+        );
+        let ai_ready = ai_config.is_some();
+        let ai_config = ai_config.cloned();
+        let copied_notice = self.notice.clone();
+        let busy = self.job.is_some();
+        let scanned = self.scanned;
+        let summary = summary_text(&self.entries);
+        let mut action = LocalizationAction::None;
+        let mut go_settings = false;
+
+        let _ = ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(container)
+                .layout(Layout::top_down(Align::LEFT)),
+            |ui| {
+                paint_localization_background(ui, rect);
+                ui.set_width(width);
+                let _ = ScrollArea::vertical()
+                    .id_salt("localization_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(
+                            RichText::new("汉化")
+                                .font(theme::bold(30.0))
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "扫描模组库中的 i18n 文本，使用 AI 补全简体中文翻译。",
+                            )
+                            .font(theme::regular(14.0))
+                            .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.add_space(if compact { 14.0 } else { 20.0 });
+
+                        if let Some(notice) = &copied_notice {
+                            status_line(ui, &notice.text, notice.color);
+                            ui.add_space(12.0);
+                        }
+
+                        if !ai_ready {
+                            Frame::new()
+                                .fill(Color32::from_rgb(255, 248, 235))
+                                .stroke(Stroke::new(1.0, Color32::from_rgb(247, 224, 184)))
+                                .corner_radius(CornerRadius::same(14))
+                                .inner_margin(Margin::symmetric(14, 12))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(
+                                                    "尚未配置 AI 翻译接口，仍可扫描，但生成和完善按钮会禁用。",
+                                                )
+                                                .font(theme::regular(13.0))
+                                                .color(Color32::from_rgb(143, 88, 17)),
+                                            )
+                                            .wrap_mode(TextWrapMode::Wrap),
+                                        );
+                                        if small_button(
+                                            ui,
+                                            Id::unique(LOCALIZE_GO_SETTINGS_BUTTON_ID),
+                                            "前往设置",
+                                            true,
+                                        ) {
+                                            go_settings = true;
+                                        }
+                                    });
+                                });
+                            ui.add_space(12.0);
+                        }
+
+                        Frame::new()
+                            .fill(theme::CARD_BG)
+                            .stroke(Stroke::new(1.0, theme::CARD_BORDER))
+                            .corner_radius(CornerRadius::same(18))
+                            .inner_margin(Margin::symmetric(18, 16))
+                            .shadow(egui::Shadow {
+                                offset: [0, 10],
+                                blur: 26,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(50, 58, 104, 16),
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let (icon_rect, _) =
+                                        ui.allocate_exact_size(vec2(42.0, 42.0), egui::Sense::hover());
+                                    let painter = ui.painter();
+                                    painter.rect_filled(
+                                        icon_rect,
+                                        CornerRadius::same(12),
+                                        Color32::from_rgb(240, 238, 255),
+                                    );
+                                    icons::paint_nav_icon(
+                                        painter,
+                                        NavIcon::Localize,
+                                        icon_rect.center(),
+                                        theme::ACCENT,
+                                        false,
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.vertical(|ui| {
+                                        ui.add_space(1.0);
+                                        ui.label(
+                                            RichText::new("扫描模组 i18n")
+                                                .font(theme::bold(17.0))
+                                                .color(theme::TEXT_PRIMARY),
+                                        );
+                                        ui.add_space(2.0);
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(
+                                                    "比较每个 i18n 目录中的 default.json 与 zh.json，标记缺失或尚未翻译完的条目。",
+                                                )
+                                                .font(theme::regular(12.5))
+                                                .color(theme::TEXT_SECONDARY),
+                                            )
+                                            .wrap_mode(TextWrapMode::Wrap),
+                                        );
+                                    });
+                                });
+                                ui.add_space(12.0);
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(if scanned {
+                                            summary.as_str()
+                                        } else {
+                                            "尚未扫描。点击“扫描模组”查找模组库中带 i18n 的组件。"
+                                        })
+                                        .font(theme::regular(13.0))
+                                        .color(theme::TEXT_SECONDARY),
+                                    )
+                                    .wrap_mode(TextWrapMode::Wrap),
+                                );
+                                ui.add_space(12.0);
+                                ui.allocate_ui_with_layout(
+                                    vec2(ui.available_width(), 42.0),
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        if action_button(
+                                            ui,
+                                            Id::unique(LOCALIZE_SCAN_BUTTON_ID),
+                                            "扫描模组",
+                                            ButtonKind::Primary,
+                                            !busy,
+                                        ) {
+                                            action = LocalizationAction::Scan;
+                                        }
+                                    },
+                                );
+                            });
+
+                        ui.add_space(16.0);
+                        if !scanned {
+                            empty_localization_card(
+                                ui,
+                                "还没有扫描结果",
+                                "点击上方的“扫描模组”，LMM 会遍历模组库中已导入组件的 i18n 目录。",
+                            );
+                        } else if self.entries.is_empty() {
+                            empty_localization_card(
+                                ui,
+                                "没有找到带 i18n 的组件",
+                                "请先在“管理”页导入包含 i18n\\default.json 的模组，然后再次扫描。",
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(format!(
+                                    "扫描结果 · {} 个 i18n 目录",
+                                    self.entries.len()
+                                ))
+                                .font(theme::bold(14.0))
+                                .color(theme::TEXT_SECONDARY),
+                            );
+                            ui.add_space(8.0);
+                            for (index, entry) in self.entries.iter().enumerate() {
+                                let active_job = self
+                                    .job
+                                    .as_ref()
+                                    .filter(|job| job.target == entry.target);
+                                localization_card(
+                                    ui,
+                                    index,
+                                    entry,
+                                    active_job,
+                                    ai_ready,
+                                    busy,
+                                    &mut action,
+                                );
+                                ui.add_space(10.0);
+                            }
+                            ui.add_space(2.0);
+                        }
+                    });
+            },
+        );
+
+        match action {
+            LocalizationAction::Scan => self.scan(mods),
+            LocalizationAction::Generate(index) => {
+                if let Some(config) = ai_config {
+                    self.start_translation(index, config);
+                }
+            }
+            LocalizationAction::Cancel => self.cancel_job(),
+            LocalizationAction::None => {}
+        }
+        go_settings
+    }
+}
+
+fn display_name(target: &LocalizationTarget) -> String {
+    if target.component_name.trim().is_empty()
+        || target
+            .component_name
+            .eq_ignore_ascii_case(&target.package_name)
+    {
+        target.package_name.clone()
+    } else {
+        format!("{} / {}", target.package_name, target.component_name)
+    }
+}
+
+fn paint_localization_background(ui: &Ui, rect: Rect) {
+    let painter = ui.painter().clone();
+    painter.circle_filled(
+        pos2(rect.right() - 18.0, rect.top() + 8.0),
+        220.0,
+        Color32::from_rgba_unmultiplied(108, 92, 238, 10),
+    );
+    painter.circle_stroke(
+        pos2(rect.left() + 34.0, rect.bottom() - 28.0),
+        158.0,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(108, 92, 238, 20)),
+    );
+    painter.circle_filled(
+        pos2(rect.left() + 176.0, rect.bottom() - 90.0),
+        5.0,
+        Color32::from_rgba_unmultiplied(108, 92, 238, 34),
+    );
+}
+
+fn empty_localization_card(ui: &mut Ui, title: &str, body: &str) {
+    Frame::new()
+        .fill(theme::CARD_BG)
+        .stroke(Stroke::new(1.0, theme::CARD_BORDER))
+        .corner_radius(CornerRadius::same(18))
+        .inner_margin(Margin::symmetric(20, 20))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(title)
+                    .font(theme::bold(16.0))
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.add_space(5.0);
+            ui.add(
+                Label::new(
+                    RichText::new(body)
+                        .font(theme::regular(13.0))
+                        .color(theme::TEXT_SECONDARY),
+                )
+                .wrap_mode(TextWrapMode::Wrap),
+            );
+        });
+}
+
+fn localization_card(
+    ui: &mut Ui,
+    index: usize,
+    entry: &LocalizationEntry,
+    active_job: Option<&LocalizationJob>,
+    ai_ready: bool,
+    any_job: bool,
+    action: &mut LocalizationAction,
+) {
+    let target = &entry.target;
+    let (badge, foreground, background, dot) = badge_style(&entry.kind);
+    Frame::new()
+        .fill(theme::CARD_BG)
+        .stroke(Stroke::new(1.0, theme::CARD_BORDER))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::symmetric(16, 14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.add(
+                        Label::new(
+                            RichText::new(&target.package_name)
+                                .font(theme::bold(15.5))
+                                .color(theme::TEXT_PRIMARY),
+                        )
+                        .wrap_mode(TextWrapMode::Wrap),
+                    );
+                    ui.add_space(2.0);
+                    let meta = if target.component_name == target.package_name {
+                        target.unique_id.clone()
+                    } else if target.unique_id.is_empty() {
+                        target.component_name.clone()
+                    } else {
+                        format!("{} · {}", target.component_name, target.unique_id)
+                    };
+                    if !meta.trim().is_empty() {
+                        ui.add(
+                            Label::new(
+                                RichText::new(meta)
+                                    .font(theme::regular(12.0))
+                                    .color(theme::TEXT_MUTED),
+                            )
+                            .wrap_mode(TextWrapMode::Wrap),
+                        );
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    pill_badge(ui, &badge, foreground, background, dot);
+                });
+            });
+            ui.add_space(7.0);
+            let (body, body_color) = match &entry.kind {
+                LocalizationKind::Missing { total } => (
+                    format!(
+                        "default.json 中有 {total} 条可翻译文本。点击“生成 zh.json”会让 AI 创建完整译文。"
+                    ),
+                    theme::TEXT_SECONDARY,
+                ),
+                LocalizationKind::Incomplete {
+                    total,
+                    present,
+                    missing,
+                } => (
+                    format!(
+                        "default.json 共 {total} 条，zh.json 已有 {present} 条。AI 只补缺失的 {missing} 条，不覆盖已有译文。"
+                    ),
+                    theme::TEXT_SECONDARY,
+                ),
+                LocalizationKind::Complete { total } => (
+                    format!("zh.json 已包含 default.json 的全部 {total} 条可翻译文本。"),
+                    theme::TEXT_SECONDARY,
+                ),
+                LocalizationKind::NoDefault => (
+                    "这个 i18n 目录没有 default.json，无法比较或生成。".to_owned(),
+                    theme::WARNING,
+                ),
+                LocalizationKind::InvalidDefault(error)
+                | LocalizationKind::InvalidTranslation(error) => {
+                    (error.clone(), theme::DANGER)
+                }
+            };
+            ui.add(
+                Label::new(RichText::new(body).font(theme::regular(13.0)).color(body_color))
+                    .wrap_mode(TextWrapMode::Wrap),
+            );
+
+            if !entry.kind.is_actionable() {
+                return;
+            }
+            ui.add_space(10.0);
+            if let Some(job) = active_job {
+                let fraction = if job.total == 0 {
+                    0.0
+                } else {
+                    (job.completed as f32 / job.total as f32).clamp(0.0, 1.0)
+                };
+                ui.add(
+                    Label::new(
+                        RichText::new(format!(
+                            "正在调用 AI 翻译：已保存 {} / {} 条…",
+                            job.completed, job.total
+                        ))
+                        .font(theme::regular(12.5))
+                        .color(theme::ACCENT),
+                    )
+                    .wrap_mode(TextWrapMode::Wrap),
+                );
+                ui.add_space(6.0);
+                progress_bar(ui, fraction);
+                ui.add_space(8.0);
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), 42.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        if action_button(
+                            ui,
+                            Id::unique(LOCALIZE_CANCEL_BUTTON_ID),
+                            if job.cancel_requested {
+                                "正在取消…"
+                            } else {
+                                "取消翻译"
+                            },
+                            ButtonKind::Secondary,
+                            !job.cancel_requested,
+                        ) {
+                            *action = LocalizationAction::Cancel;
+                        }
+                    },
+                );
+            } else {
+                let label = match &entry.kind {
+                    LocalizationKind::Missing { .. } => "生成 zh.json",
+                    LocalizationKind::Incomplete { .. } => "完善 zh.json",
+                    _ => "生成 zh.json",
+                };
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), 42.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        if action_button(
+                            ui,
+                            Id::unique(("localization_generate", index)),
+                            label,
+                            ButtonKind::Primary,
+                            ai_ready && !any_job,
+                        ) {
+                            *action = LocalizationAction::Generate(index);
+                        }
+                    },
+                );
+            }
+        });
+}
+
+fn badge_style(kind: &LocalizationKind) -> (String, Color32, Color32, Color32) {
+    match kind {
+        LocalizationKind::Missing { .. } => (
+            "缺少 zh.json".to_owned(),
+            Color32::from_rgb(166, 98, 18),
+            Color32::from_rgb(255, 243, 224),
+            Color32::from_rgb(221, 152, 58),
+        ),
+        LocalizationKind::Incomplete { missing, .. } => (
+            format!("缺少 {missing} 条"),
+            Color32::from_rgb(166, 98, 18),
+            Color32::from_rgb(255, 243, 224),
+            Color32::from_rgb(221, 152, 58),
+        ),
+        LocalizationKind::Complete { .. } => (
+            "汉化完整".to_owned(),
+            theme::SUCCESS,
+            Color32::from_rgb(232, 247, 241),
+            Color32::from_rgb(34, 166, 123),
+        ),
+        LocalizationKind::NoDefault => (
+            "缺少 default.json".to_owned(),
+            Color32::from_rgb(166, 98, 18),
+            Color32::from_rgb(255, 243, 224),
+            Color32::from_rgb(221, 152, 58),
+        ),
+        LocalizationKind::InvalidDefault(_) | LocalizationKind::InvalidTranslation(_) => (
+            "格式错误".to_owned(),
+            theme::DANGER,
+            Color32::from_rgb(253, 236, 238),
+            Color32::from_rgb(208, 88, 93),
+        ),
+    }
+}
+
+fn progress_bar(ui: &mut Ui, fraction: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), egui::Sense::hover());
+    let radius = CornerRadius::same(3);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, Color32::from_rgb(233, 236, 247));
+    let filled_width = rect.width() * fraction.clamp(0.0, 1.0);
+    if filled_width > 0.5 {
+        painter.rect_filled(
+            Rect::from_min_size(rect.min, vec2(filled_width, rect.height())),
+            radius,
+            theme::ACCENT,
+        );
+    }
+}
+
+fn status_line(ui: &mut Ui, text: &str, color: Color32) {
+    ui.horizontal(|ui| {
+        let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 18.0), egui::Sense::hover());
+        ui.painter()
+            .circle_filled(pos2(dot_rect.left() + 4.0, dot_rect.center().y), 3.0, color);
+        ui.add(
+            Label::new(RichText::new(text).font(theme::regular(13.0)).color(color))
+                .wrap_mode(TextWrapMode::Wrap),
+        );
+    });
+}
+
+fn system_prompt() -> &'static str {
+    "你是《星露谷物语》模组的专业本地化译者。把给定的模组文本翻译成自然、简洁的简体中文，保留游戏术语与原文语气。只翻译每条 text，不要翻译 id。必须返回纯 JSON，结构为 {\"translations\":{\"1\":\"中文译文\"}}，包含全部 id，不要 Markdown 代码块或额外说明。必须完整保留 {{...}}、{0}、%s、%1$s 等占位符的数量、大小写与内容，不要添加原文没有的信息。"
+}
+
+fn build_user_prompt(target: &LocalizationTarget, entries: &[StringLeaf]) -> String {
+    let items: Vec<Value> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, leaf)| {
+            json!({
+                "id": (index + 1).to_string(),
+                "text": leaf.text,
+            })
+        })
+        .collect();
+    format!(
+        "模组：{}\n组件：{}\n请翻译以下 {} 条文本：\n{}",
+        target.package_name,
+        target.component_name,
+        entries.len(),
+        Value::Array(items)
+    )
+}
+
+fn translate_batch_with<F>(
+    config: &AiConfig,
+    target: &LocalizationTarget,
+    entries: &[StringLeaf],
+    transport: &mut F,
+) -> Result<Vec<String>, String>
+where
+    F: FnMut(&AiConfig, &str, &str) -> Result<String, String>,
+{
+    let prompt = build_user_prompt(target, entries);
+    let response = transport(config, system_prompt(), &prompt)?;
+    parse_translations_response(&response, entries)
+}
+
+fn parse_translations_response(
+    response: &str,
+    entries: &[StringLeaf],
+) -> Result<Vec<String>, String> {
+    let root = extract_json_value(response)?;
+    let object = root
+        .as_object()
+        .ok_or_else(|| "AI 返回的译文不是 JSON 对象。".to_owned())?;
+    let translations = match object.get("translations") {
+        Some(Value::Object(translations)) => translations,
+        Some(_) => return Err("AI 返回的 translations 字段不是 JSON 对象。".to_owned()),
+        None => object,
+    };
+    let mut result = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let id = (index + 1).to_string();
+        let value = translations
+            .get(&id)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("AI 返回的译文缺少 id={id}。"))?;
+        if value.trim().is_empty() {
+            return Err(format!("AI 返回的 id={id} 译文为空。"));
+        }
+        if placeholder_tokens(&entry.text) != placeholder_tokens(value) {
+            return Err(format!(
+                "AI 返回的 id={id} 译文未完整保留占位符，已放弃写入这一批。"
+            ));
+        }
+        result.push(value.to_owned());
+    }
+    Ok(result)
+}
+
+fn extract_json_value(response: &str) -> Result<Value, String> {
+    let trimmed = response.trim();
+    if let Ok(value) = serde_json::from_str(trimmed) {
+        return Ok(value);
+    }
+    if let Some(unfenced) = strip_code_fence(trimmed)
+        && let Ok(value) = serde_json::from_str(unfenced)
+    {
+        return Ok(value);
+    }
+    let start = trimmed
+        .find('{')
+        .ok_or_else(|| "AI 没有返回 JSON 对象。".to_owned())?;
+    let end = trimmed
+        .rfind('}')
+        .ok_or_else(|| "AI 没有返回完整的 JSON 对象。".to_owned())?;
+    if end <= start {
+        return Err("AI 没有返回完整的 JSON 对象。".to_owned());
+    }
+    serde_json::from_str(&trimmed[start..=end])
+        .map_err(|error| format!("无法解析 AI 返回的 JSON：{error}"))
+}
+
+fn strip_code_fence(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("```")?;
+    let body = match rest.find('\n') {
+        Some(newline) => &rest[newline + 1..],
+        None => rest,
+    };
+    body.trim_end().strip_suffix("```").map(str::trim)
+}
+
+fn placeholder_tokens(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '{' && index + 1 < chars.len() && chars[index + 1] == '{' {
+            let mut end = index + 2;
+            while end + 1 < chars.len() && !(chars[end] == '}' && chars[end + 1] == '}') {
+                end += 1;
+            }
+            if end + 1 < chars.len() {
+                tokens.push(chars[index..=end + 1].iter().collect());
+                index = end + 2;
+                continue;
+            }
+        }
+        if chars[index] == '{' {
+            let mut end = index + 1;
+            while end < chars.len() && chars[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > index + 1 && end < chars.len() && chars[end] == '}' {
+                tokens.push(chars[index..=end].iter().collect());
+                index = end + 1;
+                continue;
+            }
+        }
+        if chars[index] == '%' {
+            let mut cursor = index + 1;
+            while cursor < chars.len() && chars[cursor].is_ascii_digit() {
+                cursor += 1;
+            }
+            if cursor < chars.len() && chars[cursor] == '$' {
+                cursor += 1;
+            }
+            if cursor < chars.len() {
+                let spec = chars[cursor];
+                if matches!(spec, 's' | 'd' | 'i' | 'u' | 'f' | 'x' | 'X' | '%') {
+                    tokens.push(chars[index..=cursor].iter().collect());
+                    index = cursor + 1;
+                    continue;
+                }
+            }
+        }
+        index += 1;
+    }
+    tokens
+}
+
+fn batch_chunks(leaves: &[StringLeaf]) -> Vec<&[StringLeaf]> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < leaves.len() {
+        let mut end = start;
+        let mut chars = 0usize;
+        while end < leaves.len() && end - start < MAX_BATCH_ENTRIES {
+            let next = leaves[end].text.chars().count();
+            if end > start && chars + next > MAX_BATCH_CHARS {
+                break;
+            }
+            chars += next;
+            end += 1;
+        }
+        chunks.push(&leaves[start..end]);
+        start = end;
+    }
+    chunks
+}
+
+fn set_translation(root: &mut Map<String, Value>, path: &[String], text: String) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let mut current = root;
+    for key in &path[..path.len() - 1] {
+        let next = current
+            .entry(key.clone())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !next.is_object() {
+            *next = Value::Object(Map::new());
+        }
+        let Some(object) = next.as_object_mut() else {
+            return false;
+        };
+        current = object;
+    }
+    let Some(last) = path.last() else {
+        return false;
+    };
+    if current
+        .get(last)
+        .and_then(Value::as_str)
+        .is_some_and(|text| !text.trim().is_empty())
+    {
+        return false;
+    }
+    current.insert(last.clone(), Value::String(text));
+    true
+}
+
+fn load_chinese_for_edit(target: &LocalizationTarget) -> Result<Map<String, Value>, String> {
+    let path = chinese_file(target);
+    if !path.exists() {
+        return Ok(Map::new());
+    }
+    let value = read_json_file(&path, "zh.json")?;
+    value
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "zh.json 顶层必须是 JSON 对象。".to_owned())
+}
+
+fn save_chinese(target: &LocalizationTarget, root: Map<String, Value>) -> Result<(), String> {
+    let mut data = serde_json::to_vec_pretty(&Value::Object(root))
+        .map_err(|error| format!("无法生成 zh.json：{error}"))?;
+    data.push(b'\n');
+    atomic_write(&chinese_file(target), &data, false)
+}
+
+fn merge_batch(
+    target: &LocalizationTarget,
+    leaves: &[StringLeaf],
+    translations: &[String],
+) -> Result<usize, String> {
+    let mut root = load_chinese_for_edit(target)?;
+    let mut inserted = 0;
+    for (leaf, translation) in leaves.iter().zip(translations.iter()) {
+        if set_translation(&mut root, &leaf.path, translation.clone()) {
+            inserted += 1;
+        }
+    }
+    save_chinese(target, root)?;
+    Ok(inserted)
+}
+
+fn run_translation_job<F>(
+    target: &LocalizationTarget,
+    config: &AiConfig,
+    cancel: &AtomicBool,
+    sender: &Sender<LocalizationEvent>,
+    mut transport: F,
+) -> Result<LocalizationRun, String>
+where
+    F: FnMut(&AiConfig, &str, &str) -> Result<String, String>,
+{
+    config.validate()?;
+    let inspection = inspect_target(target);
+    if matches!(inspection, LocalizationKind::Complete { .. }) {
+        return Ok(LocalizationRun {
+            translated: 0,
+            cancelled: false,
+        });
+    }
+    if !inspection.is_actionable() {
+        return Err(match inspection {
+            LocalizationKind::NoDefault => "i18n 目录中缺少 default.json。".to_owned(),
+            LocalizationKind::InvalidDefault(error)
+            | LocalizationKind::InvalidTranslation(error) => error,
+            _ => "当前汉化状态无法处理。".to_owned(),
+        });
+    }
+    let default = read_json_file(&default_file(target), "default.json")?;
+    let chinese_path = chinese_file(target);
+    let had_chinese = chinese_path.exists();
+    let chinese = if had_chinese {
+        Some(read_json_file(&chinese_path, "zh.json")?)
+    } else {
+        None
+    };
+    let missing = missing_leaves(&default, chinese.as_ref())?;
+    if !had_chinese && missing.is_empty() {
+        save_chinese(target, Map::new())?;
+        return Ok(LocalizationRun {
+            translated: 0,
+            cancelled: false,
+        });
+    }
+    let total = missing.len();
+    let mut translated = 0;
+    for batch in batch_chunks(&missing) {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(LocalizationRun {
+                translated,
+                cancelled: true,
+            });
+        }
+        let translations = translate_batch_with(config, target, batch, &mut transport)?;
+        let inserted = merge_batch(target, batch, &translations)?;
+        translated += inserted;
+        let _ = sender.send(LocalizationEvent::Progress {
+            completed: translated,
+            total,
+        });
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(LocalizationRun {
+                translated,
+                cancelled: true,
+            });
+        }
+    }
+    if !had_chinese && !chinese_path.exists() {
+        save_chinese(target, Map::new())?;
+    }
+    Ok(LocalizationRun {
+        translated,
+        cancelled: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::Mutex,
+    };
+
+    use eframe::egui::{Event, Modifiers, PointerButton, Pos2, RawInput};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "lmm-localize-test-{}-{label}-{}",
+                process::id(),
+                next_temp_id()
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sample_config(provider: AiProvider, base_url: &str) -> AiConfig {
+        AiConfig {
+            provider,
+            base_url: base_url.to_owned(),
+            model: "test-model".to_owned(),
+            api_key: "test-key".to_owned(),
+        }
+    }
+
+    fn make_target(
+        temp: &TempDir,
+        default: Option<&str>,
+        chinese: Option<&str>,
+    ) -> LocalizationTarget {
+        let i18n_dir = temp.0.join("i18n");
+        fs::create_dir_all(&i18n_dir).expect("create i18n dir");
+        if let Some(default) = default {
+            fs::write(i18n_dir.join("default.json"), default).expect("write default");
+        }
+        if let Some(chinese) = chinese {
+            fs::write(i18n_dir.join("zh.json"), chinese).expect("write zh");
+        }
+        LocalizationTarget {
+            package_id: 1,
+            package_name: "Demo Mod".to_owned(),
+            component_name: "Demo Mod".to_owned(),
+            unique_id: "Example.Demo".to_owned(),
+            enabled: true,
+            i18n_dir,
+        }
+    }
+
+    fn read_json(path: &Path) -> Value {
+        serde_json::from_str(&fs::read_to_string(path).expect("read json")).expect("parse json")
+    }
+
+    fn echo_batch(_config: &AiConfig, _system: &str, user: &str) -> Result<String, String> {
+        let start = user.find('[').expect("prompt contains entries");
+        let items: Vec<Value> = serde_json::from_str(&user[start..]).expect("parse prompt entries");
+        let mut translations = Map::new();
+        for item in items {
+            let id = item["id"].as_str().expect("entry id").to_owned();
+            let text = item["text"].as_str().expect("entry text");
+            translations.insert(id, Value::String(format!("中文 {text}")));
+        }
+        Ok(json!({"translations": translations}).to_string())
+    }
+
+    #[test]
+    fn endpoint_builder_supports_provider_bases_and_full_endpoints() {
+        for (provider, base, expected) in [
+            (
+                AiProvider::OpenAi,
+                "https://api.openai.com/v1",
+                "https://api.openai.com/v1/chat/completions",
+            ),
+            (
+                AiProvider::OpenAi,
+                "https://api.openai.com",
+                "https://api.openai.com/v1/chat/completions",
+            ),
+            (
+                AiProvider::OpenAi,
+                "https://proxy.example/openai",
+                "https://proxy.example/openai/chat/completions",
+            ),
+            (
+                AiProvider::OpenAi,
+                "https://open.bigmodel.cn/api/paas/v4",
+                "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+            ),
+            (
+                AiProvider::OpenAi,
+                "https://proxy.example/v1/chat/completions",
+                "https://proxy.example/v1/chat/completions",
+            ),
+            (
+                AiProvider::Anthropic,
+                "https://api.anthropic.com",
+                "https://api.anthropic.com/v1/messages",
+            ),
+            (
+                AiProvider::Anthropic,
+                "https://proxy.example/anthropic/v1",
+                "https://proxy.example/anthropic/v1/messages",
+            ),
+            (
+                AiProvider::Anthropic,
+                "https://proxy.example/v1/messages",
+                "https://proxy.example/v1/messages",
+            ),
+        ] {
+            let config = sample_config(provider, base);
+            assert_eq!(config.endpoint().as_deref(), Ok(expected));
+            assert!(config.validate().is_ok());
+        }
+
+        let bad = sample_config(AiProvider::OpenAi, "not a url");
+        assert!(bad.endpoint().unwrap_err().contains("URL"));
+        assert!(bad.validate().is_err());
+        let query = sample_config(AiProvider::OpenAi, "https://example.com/v1?x=1");
+        assert!(query.endpoint().unwrap_err().contains("查询参数"));
+        let mut missing_key = sample_config(AiProvider::OpenAi, "https://example.com/v1");
+        missing_key.api_key = "  ".to_owned();
+        assert!(missing_key.validate().unwrap_err().contains("API Key"));
+    }
+
+    #[test]
+    fn ai_config_round_trips_privately_and_rejects_invalid_files() {
+        let temp = TempDir::new("config");
+        let path = temp.0.join("ai_config.json");
+        assert_eq!(load_ai_config_from(&path).expect("missing config"), None);
+
+        let config = AiConfig {
+            provider: AiProvider::Anthropic,
+            base_url: "  https://api.anthropic.com/  ".to_owned(),
+            model: "  claude-test  ".to_owned(),
+            api_key: "  \"secret-key\"  ".to_owned(),
+        };
+        write_ai_config_to(&path, &config).expect("write config");
+        let loaded = load_ai_config_from(&path)
+            .expect("load config")
+            .expect("some config");
+        assert_eq!(loaded.provider, AiProvider::Anthropic);
+        assert_eq!(loaded.base_url, "https://api.anthropic.com");
+        assert_eq!(loaded.model, "claude-test");
+        assert_eq!(loaded.api_key, "secret-key");
+        assert!(!format!("{loaded:?}").contains("secret-key"));
+
+        fs::write(&path, "not json").expect("write invalid config");
+        assert!(load_ai_config_from(&path).unwrap_err().contains("解析"));
+        let mut invalid = sample_config(AiProvider::OpenAi, "ftp://example.com");
+        assert!(write_ai_config_to(&path, &invalid).is_err());
+        invalid.base_url = "https://example.com/v1".to_owned();
+        write_ai_config_to(&path, &invalid).expect("overwrite config");
+        clear_ai_config_at(&path).expect("clear config");
+        assert!(!path.exists());
+        clear_ai_config_at(&path).expect("clearing absent config is fine");
+
+        let settings = AiSettings::default();
+        assert_eq!(settings.provider, AiProvider::OpenAi);
+        assert_eq!(settings.base_url, "https://api.openai.com/v1");
+    }
+
+    #[test]
+    fn inspection_marks_missing_incomplete_complete_and_invalid_translations() {
+        let default = r#"{"a":"One","b":{"c":"Two"}}"#;
+        let temp = TempDir::new("missing");
+        let target = make_target(&temp, Some(default), None);
+        assert_eq!(
+            inspect_target(&target),
+            LocalizationKind::Missing { total: 2 }
+        );
+
+        let temp = TempDir::new("incomplete");
+        let target = make_target(&temp, Some(default), Some(r#"{"a":"已有"}"#));
+        assert_eq!(
+            inspect_target(&target),
+            LocalizationKind::Incomplete {
+                total: 2,
+                present: 1,
+                missing: 1,
+            }
+        );
+
+        let temp = TempDir::new("empty");
+        let target = make_target(
+            &temp,
+            Some(default),
+            Some(r#"{"a":"已有","b":{"c":"   "}}"#),
+        );
+        assert_eq!(
+            inspect_target(&target),
+            LocalizationKind::Incomplete {
+                total: 2,
+                present: 1,
+                missing: 1,
+            }
+        );
+
+        let temp = TempDir::new("complete");
+        let target = make_target(
+            &temp,
+            Some(default),
+            Some(r#"{"a":"已有","b":{"c":"也已"},"extra":"保留"}"#),
+        );
+        assert_eq!(
+            inspect_target(&target),
+            LocalizationKind::Complete { total: 2 }
+        );
+
+        let temp = TempDir::new("invalid-zh");
+        let target = make_target(&temp, Some(default), Some("{"));
+        assert!(matches!(
+            inspect_target(&target),
+            LocalizationKind::InvalidTranslation(_)
+        ));
+
+        let temp = TempDir::new("invalid-default");
+        let target = make_target(&temp, Some("[]"), None);
+        assert!(matches!(
+            inspect_target(&target),
+            LocalizationKind::InvalidDefault(_)
+        ));
+
+        let temp = TempDir::new("no-default");
+        let target = make_target(&temp, None, None);
+        assert_eq!(inspect_target(&target), LocalizationKind::NoDefault);
+    }
+
+    #[test]
+    fn inspection_accepts_bom_comments_and_trailing_commas() {
+        let temp = TempDir::new("jsonc");
+        let target = make_target(
+            &temp,
+            Some("\u{feff}{\n// source note\n\"a\": \"One\",\n\"b\": \"Two\",\n}\n"),
+            Some(
+                "{\n/* translated partly */\n\"a\": \"已有\",\n// keep the URL https://example.com/a//b\n}\n",
+            ),
+        );
+        assert_eq!(
+            inspect_target(&target),
+            LocalizationKind::Incomplete {
+                total: 2,
+                present: 1,
+                missing: 1,
+            }
+        );
+        fs::write(
+            chinese_file(&target),
+            "\u{feff}{\n\"a\": \"已有\",\n\"b\": \"也已\",\n}\n",
+        )
+        .expect("write complete JSONC");
+        assert_eq!(
+            inspect_target(&target),
+            LocalizationKind::Complete { total: 2 }
+        );
+
+        let relaxed =
+            relax_json_string_escapes(r#"{"a":"it\'s","b":"line\nnext","c":"https:\/\/x"}"#);
+        let parsed: Value = serde_json::from_str(&relaxed).expect("parse relaxed escapes");
+        assert_eq!(parsed["a"], "it's");
+        assert_eq!(parsed["b"], "line\nnext");
+        assert_eq!(parsed["c"], "https://x");
+    }
+
+    #[test]
+    fn placeholder_tokens_cover_smapi_positional_and_printf_tokens() {
+        assert_eq!(
+            placeholder_tokens("Hi {{name}}, {0}, %s, %1$s and 50%"),
+            ["{{name}}", "{0}", "%s", "%1$s"]
+        );
+        assert!(placeholder_tokens("No placeholders here").is_empty());
+    }
+
+    #[test]
+    fn response_parser_accepts_fences_and_rejects_missing_ids_or_changed_placeholders() {
+        let entries = vec![
+            StringLeaf {
+                path: vec!["a".to_owned()],
+                text: "Hello {{name}}".to_owned(),
+            },
+            StringLeaf {
+                path: vec!["b".to_owned()],
+                text: "Count {0}".to_owned(),
+            },
+        ];
+        let fenced =
+            "```json\n{\"translations\":{\"1\":\"你好 {{name}}\",\"2\":\"数量 {0}\"}}\n```";
+        assert_eq!(
+            parse_translations_response(fenced, &entries).expect("parse fenced response"),
+            ["你好 {{name}}", "数量 {0}"]
+        );
+        let direct = r#"{"1":"你好 {{name}}","2":"数量 {0}"}"#;
+        assert_eq!(
+            parse_translations_response(direct, &entries).expect("parse direct response"),
+            ["你好 {{name}}", "数量 {0}"]
+        );
+
+        let missing = r#"{"translations":{"1":"你好 {{name}}"}}"#;
+        assert!(
+            parse_translations_response(missing, &entries)
+                .unwrap_err()
+                .contains("id=2")
+        );
+        let changed = r#"{"translations":{"1":"你好 name","2":"数量 {0}"}}"#;
+        assert!(
+            parse_translations_response(changed, &entries)
+                .unwrap_err()
+                .contains("占位符")
+        );
+        let empty = r#"{"translations":{"1":"你好 {{name}}","2":"   "}}"#;
+        assert!(parse_translations_response(empty, &entries).is_err());
+    }
+
+    #[test]
+    fn translation_job_only_fills_missing_entries_and_preserves_existing() {
+        let temp = TempDir::new("partial");
+        let target = make_target(
+            &temp,
+            Some(r#"{"a":"Hello","b":"World","nested":{"c":"Value {{name}}"}}"#),
+            Some(r#"{"a":"你好"}"#),
+        );
+        let config = sample_config(AiProvider::OpenAi, "https://api.openai.com/v1");
+        let cancel = AtomicBool::new(false);
+        let (sender, receiver) = mpsc::channel();
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let recorded = prompts.clone();
+        let result = run_translation_job(
+            &target,
+            &config,
+            &cancel,
+            &sender,
+            move |config, system, user| {
+                recorded.lock().unwrap().push(user.to_owned());
+                echo_batch(config, system, user)
+            },
+        )
+        .expect("translate partial file");
+        assert_eq!(result.translated, 2);
+        assert!(!result.cancelled);
+
+        let prompts = prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        let start = prompts[0].find('[').expect("prompt entries");
+        let items: Vec<Value> = serde_json::from_str(&prompts[0][start..]).expect("parse entries");
+        let texts: Vec<&str> = items
+            .iter()
+            .map(|item| item["text"].as_str().expect("text"))
+            .collect();
+        assert_eq!(texts, ["World", "Value {{name}}"]);
+
+        let saved = read_json(&chinese_file(&target));
+        assert_eq!(saved["a"], "你好");
+        assert_eq!(saved["b"], "中文 World");
+        assert_eq!(saved["nested"]["c"], "中文 Value {{name}}");
+        assert_eq!(
+            inspect_target(&target),
+            LocalizationKind::Complete { total: 3 }
+        );
+        let events: Vec<_> = receiver.try_iter().collect();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            LocalizationEvent::Progress {
+                completed: 2,
+                total: 2
+            }
+        )));
+    }
+
+    #[test]
+    fn translation_job_creates_file_in_bounded_batches() {
+        let temp = TempDir::new("batches");
+        let mut default = Map::new();
+        for index in 0..35 {
+            default.insert(
+                format!("k{index:02}"),
+                Value::String(format!("Text {index}")),
+            );
+        }
+        let target = make_target(&temp, Some(&Value::Object(default).to_string()), None);
+        let config = sample_config(AiProvider::OpenAi, "https://api.openai.com/v1");
+        let cancel = AtomicBool::new(false);
+        let (sender, _receiver) = mpsc::channel();
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let recorded = batches.clone();
+        let result = run_translation_job(
+            &target,
+            &config,
+            &cancel,
+            &sender,
+            move |config, system, user| {
+                let start = user.find('[').expect("prompt entries");
+                let items: Vec<Value> =
+                    serde_json::from_str(&user[start..]).expect("parse entries");
+                recorded.lock().unwrap().push(items.len());
+                echo_batch(config, system, user)
+            },
+        )
+        .expect("translate missing file");
+        assert_eq!(result.translated, 35);
+        assert!(!result.cancelled);
+        assert_eq!(*batches.lock().unwrap(), [30, 5]);
+        let saved = read_json(&chinese_file(&target));
+        assert_eq!(saved.as_object().expect("object").len(), 35);
+        assert_eq!(saved["k34"], "中文 Text 34");
+        assert_eq!(
+            inspect_target(&target),
+            LocalizationKind::Complete { total: 35 }
+        );
+    }
+
+    #[test]
+    fn placeholder_or_format_failure_never_writes_partial_output() {
+        let temp = TempDir::new("bad-response");
+        let target = make_target(&temp, Some(r#"{"a":"Hello {{name}}"}"#), None);
+        let config = sample_config(AiProvider::OpenAi, "https://api.openai.com/v1");
+        let cancel = AtomicBool::new(false);
+        let (sender, _receiver) = mpsc::channel();
+        let error = run_translation_job(&target, &config, &cancel, &sender, |_, _, _| {
+            Ok(r#"{"translations":{"1":"你好 name"}}"#.to_owned())
+        })
+        .expect_err("placeholder mismatch should fail");
+        assert!(error.contains("占位符"));
+        assert!(!chinese_file(&target).exists());
+    }
+
+    #[test]
+    fn cancelled_job_stops_before_calling_ai_or_between_batches() {
+        let temp = TempDir::new("cancel-before");
+        let target = make_target(&temp, Some(r#"{"a":"Hello"}"#), None);
+        let config = sample_config(AiProvider::OpenAi, "https://api.openai.com/v1");
+        let cancel = AtomicBool::new(true);
+        let (sender, _receiver) = mpsc::channel();
+        let calls = Arc::new(Mutex::new(0usize));
+        let recorded = calls.clone();
+        let result = run_translation_job(&target, &config, &cancel, &sender, move |_, _, _| {
+            *recorded.lock().unwrap() += 1;
+            Ok(r#"{"translations":{"1":"你好"}}"#.to_owned())
+        })
+        .expect("cancelled job is not an error");
+        assert!(result.cancelled);
+        assert_eq!(result.translated, 0);
+        assert_eq!(*calls.lock().unwrap(), 0);
+        assert!(!chinese_file(&target).exists());
+
+        let temp = TempDir::new("cancel-between");
+        let mut default = Map::new();
+        for index in 0..35 {
+            default.insert(
+                format!("k{index:02}"),
+                Value::String(format!("Text {index}")),
+            );
+        }
+        let target = make_target(&temp, Some(&Value::Object(default).to_string()), None);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (sender, _receiver) = mpsc::channel();
+        let signal = cancel.clone();
+        let result = run_translation_job(
+            &target,
+            &config,
+            &cancel,
+            &sender,
+            move |config, system, user| {
+                signal.store(true, Ordering::Relaxed);
+                echo_batch(config, system, user)
+            },
+        )
+        .expect("cancelled job keeps completed batches");
+        assert!(result.cancelled);
+        assert_eq!(result.translated, 30);
+        let saved = read_json(&chinese_file(&target));
+        assert_eq!(saved.as_object().expect("object").len(), 30);
+    }
+
+    fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack
+            .windows(needle.len())
+            .position(|window| window == needle)
+    }
+
+    fn spawn_http_server(
+        status: &'static str,
+        response_body: String,
+    ) -> (String, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let address = listener.local_addr().expect("listener address");
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set read timeout");
+            let mut data = Vec::new();
+            let mut buffer = [0u8; 4096];
+            let mut expected = None;
+            loop {
+                let read = stream.read(&mut buffer).expect("read request");
+                if read == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buffer[..read]);
+                if expected.is_none()
+                    && let Some(header_end) = find_bytes(&data, b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&data[..header_end]);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let lower = line.to_ascii_lowercase();
+                            lower
+                                .strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    expected = Some(header_end + 4 + length);
+                }
+                if expected.is_some_and(|length| data.len() >= length) {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write response");
+            stream.flush().expect("flush response");
+            String::from_utf8_lossy(&data).into_owned()
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    fn request_parts(request: &str) -> (String, Value) {
+        let (head, body) = request.split_once("\r\n\r\n").expect("split request");
+        (
+            head.to_ascii_lowercase(),
+            serde_json::from_str(body).expect("parse request body"),
+        )
+    }
+
+    #[test]
+    fn openai_and_anthropic_requests_use_expected_protocols() {
+        let answer = r#"{"translations":{"1":"你好"}}"#;
+        let body = json!({"choices": [{"message": {"content": answer}}]}).to_string();
+        let (base_url, server) = spawn_http_server("200 OK", body);
+        let config = sample_config(AiProvider::OpenAi, &format!("{base_url}/v1"));
+        let result =
+            send_ai_message(&config, "system prompt", "user prompt").expect("OpenAI response");
+        assert_eq!(result, answer);
+        let request = server.join().expect("join OpenAI server");
+        let (head, payload) = request_parts(&request);
+        assert!(head.starts_with("post /v1/chat/completions http/1.1"));
+        assert!(head.contains("authorization: bearer test-key"));
+        assert_eq!(payload["model"], "test-model");
+        assert_eq!(payload["messages"][0]["role"], "system");
+        assert_eq!(payload["messages"][0]["content"], "system prompt");
+        assert_eq!(payload["messages"][1]["content"], "user prompt");
+
+        let body = json!({"content": [{"type": "text", "text": answer}]}).to_string();
+        let (base_url, server) = spawn_http_server("200 OK", body);
+        let config = sample_config(AiProvider::Anthropic, &base_url);
+        let result =
+            send_ai_message(&config, "system prompt", "user prompt").expect("Anthropic response");
+        assert_eq!(result, answer);
+        let request = server.join().expect("join Anthropic server");
+        let (head, payload) = request_parts(&request);
+        assert!(head.starts_with("post /v1/messages http/1.1"));
+        assert!(head.contains("x-api-key: test-key"));
+        assert!(head.contains("anthropic-version: 2023-06-01"));
+        assert_eq!(payload["max_tokens"], ANTHROPIC_MAX_TOKENS);
+        assert_eq!(payload["system"], "system prompt");
+        assert_eq!(payload["messages"][0]["content"], "user prompt");
+    }
+
+    #[test]
+    fn http_errors_include_provider_details_without_hiding_status() {
+        let (base_url, server) = spawn_http_server(
+            "401 Unauthorized",
+            r#"{"error":{"message":"invalid api key"}}"#.to_owned(),
+        );
+        let config = sample_config(AiProvider::OpenAi, &format!("{base_url}/v1"));
+        let error = send_ai_message(&config, "system", "user").expect_err("401 should fail");
+        assert!(error.contains("HTTP 401"));
+        assert!(error.contains("invalid api key"));
+        server.join().expect("join error server");
+    }
+
+    #[test]
+    fn translation_job_uses_http_transport_end_to_end() {
+        let temp = TempDir::new("end-to-end");
+        let target = make_target(
+            &temp,
+            Some(r#"{"a":"Hello {{name}}","b":"Goodbye"}"#),
+            Some(r#"{"a":"你好 {{name}}"}"#),
+        );
+        let answer = r#"{"translations":{"1":"再见"}}"#;
+        let body = json!({"choices": [{"message": {"content": answer}}]}).to_string();
+        let (base_url, server) = spawn_http_server("200 OK", body);
+        let config = sample_config(AiProvider::OpenAi, &format!("{base_url}/v1"));
+        let cancel = AtomicBool::new(false);
+        let (sender, _receiver) = mpsc::channel();
+        let result = run_translation_job(&target, &config, &cancel, &sender, send_ai_message)
+            .expect("end-to-end translation");
+        assert_eq!(result.translated, 1);
+        assert!(!result.cancelled);
+        let request = server.join().expect("join translation server");
+        let (head, payload) = request_parts(&request);
+        assert!(head.starts_with("post /v1/chat/completions http/1.1"));
+        assert!(
+            payload["messages"][1]["content"]
+                .as_str()
+                .expect("user prompt")
+                .contains("Goodbye")
+        );
+        let saved = read_json(&chinese_file(&target));
+        assert_eq!(saved["a"], "你好 {{name}}");
+        assert_eq!(saved["b"], "再见");
+        assert_eq!(
+            inspect_target(&target),
+            LocalizationKind::Complete { total: 2 }
+        );
+    }
+
+    #[test]
+    fn ai_settings_card_shows_provider_fields_and_controls() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut settings = AiSettings {
+            provider: AiProvider::Anthropic,
+            base_url: "https://api.anthropic.com".to_owned(),
+            ..AiSettings::default()
+        };
+        let texts = run_settings_frame(&ctx, &mut settings);
+        for expected in [
+            "AI 翻译接口",
+            "未配置",
+            "接口类型",
+            "OpenAI 兼容",
+            "Anthropic 兼容",
+            "接口地址（Base URL）",
+            "模型名称",
+            "API Key",
+            "保存 AI 配置",
+            "尚未配置。填写并保存后，才能在“汉化”页调用 AI。",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:#?}"
+            );
+        }
+        assert!(ctx.read_response(Id::unique(AI_SAVE_BUTTON_ID)).is_some());
+        assert!(
+            ctx.read_response(Id::unique(AI_BASE_URL_INPUT_ID))
+                .is_some()
+        );
+        assert!(ctx.read_response(Id::unique(AI_MODEL_INPUT_ID)).is_some());
+        assert!(ctx.read_response(Id::unique(AI_KEY_INPUT_ID)).is_some());
+    }
+
+    fn write_demo_library(root: &Path) {
+        fs::create_dir_all(root.join("Mods").join("1").join("DemoMod").join("i18n"))
+            .expect("create demo library");
+        fs::write(
+            root.join("Mods")
+                .join("1")
+                .join("DemoMod")
+                .join("i18n")
+                .join("default.json"),
+            r#"{"hello":"Hello","bye":"Goodbye"}"#,
+        )
+        .expect("write demo default");
+        let store = json!({
+            "version": 1,
+            "next_id": 2,
+            "packages": [{
+                "id": 1,
+                "name": "Demo Mod",
+                "version": "1.0.0",
+                "author": "Test Author",
+                "source_archive": "Demo Mod-1.0.0.zip",
+                "enabled": true,
+                "components": [{
+                    "relative_dir": "DemoMod",
+                    "name": "Demo Mod",
+                    "version": "1.0.0",
+                    "author": "Test Author",
+                    "unique_id": "Example.Demo",
+                }]
+            }]
+        });
+        fs::write(
+            root.join("mods.json"),
+            serde_json::to_vec_pretty(&store).expect("serialize mod store"),
+        )
+        .expect("write mod store");
+    }
+
+    fn run_localization_frame(
+        ctx: &egui::Context,
+        manager: &mut LocalizationManager,
+        ai: Option<&AiConfig>,
+        mods: &mut ModManager,
+        events: Vec<Event>,
+        time: f64,
+    ) -> Vec<String> {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120.0, 1000.0))),
+            events,
+            time: Some(time),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(theme::CONTENT_BG))
+                .show(ui, |ui| {
+                    let rect = ui.max_rect();
+                    manager.show(ui, rect, ai, mods);
+                });
+        });
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_texts(&clipped.shape, &mut texts);
+        }
+        output.drop_without_applying_deltas();
+        texts
+    }
+
+    fn run_settings_frame(ctx: &egui::Context, settings: &mut AiSettings) -> Vec<String> {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(720.0, 1400.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(theme::CONTENT_BG))
+                .show(ui, |ui| settings.show(ui, false));
+        });
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_texts(&clipped.shape, &mut texts);
+        }
+        output.drop_without_applying_deltas();
+        texts
+    }
+
+    fn collect_texts(shape: &egui::Shape, texts: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_texts(shape, texts);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn pointer_button(position: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos: position,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn click_localization_at(
+        ctx: &egui::Context,
+        manager: &mut LocalizationManager,
+        mods: &mut ModManager,
+        ai: Option<&AiConfig>,
+        target: Pos2,
+        time: f64,
+    ) {
+        run_localization_frame(
+            ctx,
+            manager,
+            ai,
+            mods,
+            vec![Event::PointerMoved(target)],
+            time,
+        );
+        run_localization_frame(
+            ctx,
+            manager,
+            ai,
+            mods,
+            vec![pointer_button(target, true)],
+            time + 0.05,
+        );
+        run_localization_frame(
+            ctx,
+            manager,
+            ai,
+            mods,
+            vec![pointer_button(target, false)],
+            time + 0.10,
+        );
+        run_localization_frame(ctx, manager, ai, mods, Vec::new(), time + 0.25);
+    }
+
+    #[test]
+    fn scan_button_finds_i18n_and_requires_ai_configuration_for_generation() {
+        let temp = TempDir::new("localization-ui");
+        let root = temp.0.join("LMManager");
+        write_demo_library(&root);
+        let mut mods = ModManager::from_root(root);
+        let config = sample_config(AiProvider::OpenAi, "https://api.openai.com/v1");
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut manager = LocalizationManager::default();
+
+        let texts = run_localization_frame(
+            &ctx,
+            &mut manager,
+            Some(&config),
+            &mut mods,
+            Vec::new(),
+            0.0,
+        );
+        for expected in ["汉化", "扫描模组 i18n", "扫描模组"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?}"
+            );
+        }
+        assert!(texts.iter().any(|text| text.starts_with("尚未扫描")));
+        let scan_rect = ctx
+            .read_response(Id::unique(LOCALIZE_SCAN_BUTTON_ID))
+            .expect("scan button")
+            .rect;
+        click_localization_at(
+            &ctx,
+            &mut manager,
+            &mut mods,
+            Some(&config),
+            scan_rect.center(),
+            1.0,
+        );
+        let texts = run_localization_frame(
+            &ctx,
+            &mut manager,
+            Some(&config),
+            &mut mods,
+            Vec::new(),
+            1.5,
+        );
+        for expected in [
+            "发现 1 个 i18n 目录：1 个缺少 zh.json。",
+            "Demo Mod",
+            "缺少 zh.json",
+            "生成 zh.json",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?}"
+            );
+        }
+        assert!(
+            ctx.read_response(Id::unique(("localization_generate", 0)))
+                .is_some()
+        );
+
+        let texts = run_localization_frame(&ctx, &mut manager, None, &mut mods, Vec::new(), 2.0);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("尚未配置 AI 翻译接口"))
+        );
+        assert!(texts.iter().any(|text| text == "前往设置"));
+    }
+}

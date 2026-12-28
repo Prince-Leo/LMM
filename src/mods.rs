@@ -19,7 +19,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::{
     app::{pill_badge, settings_card_frame},
     browse::{CoverState, cover_uv, fetch_nexus_mod_cover, small_button},
-    config, icons, theme,
+    config, icons,
+    localize::LocalizationTarget,
+    theme,
 };
 
 const STORE_FILE: &str = "mods.json";
@@ -959,7 +961,7 @@ fn read_smapi_manifest(path: &Path) -> Result<SmapiManifest, String> {
 }
 
 /// SMAPI 允许在 manifest.json 中使用注释，而 serde_json 只接受严格 JSON。
-fn strip_jsonc(text: &str) -> String {
+pub(crate) fn strip_jsonc(text: &str) -> String {
     let without_comments = strip_json_comments(text);
     remove_trailing_commas(&without_comments)
 }
@@ -1331,6 +1333,36 @@ fn game_process_running() -> bool {
     false
 }
 
+fn collect_i18n_directories(root: &Path, directories: &mut Vec<PathBuf>) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        let mut children = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("i18n")
+            {
+                directories.push(path);
+            } else {
+                children.push(path);
+            }
+        }
+        children.sort();
+        stack.extend(children.into_iter().rev());
+    }
+}
+
 pub(crate) fn open_in_file_manager(folder: &Path) -> Result<(), String> {
     #[cfg(windows)]
     let mut command = Command::new("explorer.exe");
@@ -1616,6 +1648,50 @@ impl ModManager {
         if action != ModAction::None {
             self.handle_action(action, game_dir);
         }
+    }
+
+    /// 扫描模组库中所有已导入组件的 i18n 目录，供汉化页检查和生成译文。
+    pub(crate) fn localization_targets(&mut self) -> Result<Vec<LocalizationTarget>, String> {
+        self.ensure_loaded();
+        if let Some(error) = &self.load_error {
+            return Err(error.clone());
+        }
+        let Some(library) = self.library.as_ref() else {
+            return Err("模组库尚未加载。".to_owned());
+        };
+        let mut targets = Vec::new();
+        let mut seen = HashSet::new();
+        for package in &library.store.packages {
+            let package_dir = library.library_dir.join(package.id.to_string());
+            for component in &package.components {
+                let component_dir = if component.relative_dir.is_empty() {
+                    package_dir.clone()
+                } else {
+                    package_dir.join(&component.relative_dir)
+                };
+                let mut i18n_dirs = Vec::new();
+                collect_i18n_directories(&component_dir, &mut i18n_dirs);
+                for i18n_dir in i18n_dirs {
+                    if !seen.insert(i18n_dir.clone()) {
+                        continue;
+                    }
+                    targets.push(LocalizationTarget {
+                        package_id: package.id,
+                        package_name: package.name.clone(),
+                        component_name: component.name.clone(),
+                        unique_id: component.unique_id.clone(),
+                        enabled: package.enabled,
+                        i18n_dir,
+                    });
+                }
+            }
+        }
+        targets.sort_by(|left, right| {
+            left.package_id
+                .cmp(&right.package_id)
+                .then_with(|| left.i18n_dir.cmp(&right.i18n_dir))
+        });
+        Ok(targets)
     }
 
     /// 下载页的“待导入的下载”区域。导入结果与提示只属于下载页。
@@ -3052,6 +3128,57 @@ mod tests {
         library.disable_package(1, &game).expect("disable bundle");
         assert!(!game_mods.join("BetterJunimos").exists());
         assert!(!game_mods.join("[CP] Better Junimos Config Wizard").exists());
+    }
+
+    #[test]
+    fn localization_scan_finds_root_and_nested_i18n_directories() {
+        let temp = TempDir::new("localization-scan");
+        let manager_root = temp.0.join("LMManager");
+        fs::create_dir_all(manager_root.join("Downloads")).expect("create downloads");
+        let archive = manager_root.join("Downloads").join("Demo Mod-1.0.0.zip");
+        let manifest = manifest("Demo Mod", "Example.DemoMod", "1.0.0");
+        write_archive(
+            &archive,
+            &[
+                ("DemoMod/manifest.json", &manifest),
+                ("DemoMod/Mod.dll", "fake dll"),
+                ("DemoMod/i18n/default.json", r#"{"root":"Root text"}"#),
+                ("DemoMod/i18n/zh.json", r#"{"root":"根文本"}"#),
+                (
+                    "DemoMod/Sub/i18n/default.json",
+                    r#"{"nested":"Nested text"}"#,
+                ),
+            ],
+        );
+        let mut manager = ModManager::from_root(manager_root);
+        manager.ensure_loaded();
+        manager.import_paths(&[archive], false);
+
+        let targets = manager.localization_targets().expect("scan targets");
+        assert_eq!(targets.len(), 2);
+        assert!(targets.iter().all(|target| target.package_id == 1
+            && target.package_name == "Demo Mod"
+            && target.component_name == "Demo Mod"
+            && target.unique_id == "Example.DemoMod"));
+        let mut directories: Vec<String> = targets
+            .iter()
+            .map(|target| {
+                target
+                    .i18n_dir
+                    .strip_prefix(&temp.0)
+                    .expect("target under temp dir")
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        directories.sort();
+        assert_eq!(
+            directories,
+            [
+                "LMManager/Mods/1/DemoMod/Sub/i18n",
+                "LMManager/Mods/1/DemoMod/i18n",
+            ]
+        );
     }
 
     #[test]

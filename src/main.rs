@@ -6,6 +6,7 @@ mod config;
 mod downloads;
 mod icons;
 mod installer;
+mod localize;
 mod mods;
 mod nxm;
 mod stardew;

@@ -16,6 +16,7 @@ use crate::{
     config,
     downloads::DownloadManager,
     installer::{self, InstallerEvent, InstallerOutcome, InstallerProgress},
+    localize::{AiSettings, LocalizationManager},
     mods::{self, ModManager},
     nxm, stardew, theme,
 };
@@ -36,6 +37,9 @@ const BRAND_SUBTITLE: &str = "星露谷mod管理器";
 const NAV_START_Y: f32 = 143.0;
 const NAV_ITEM_HEIGHT: f32 = 46.0;
 const NAV_ITEM_GAP: f32 = 6.0;
+const NAV_COMPACT_THRESHOLD: f32 = 680.0;
+const NAV_COMPACT_ITEM_HEIGHT: f32 = 40.0;
+const NAV_COMPACT_ITEM_GAP: f32 = 4.0;
 const NAV_SIDE_MARGIN: f32 = 16.0;
 
 /// 左侧导航的全部页面。其他页面当前有意保持空白。
@@ -43,6 +47,7 @@ const NAV_SIDE_MARGIN: f32 = 16.0;
 pub enum Page {
     Home,
     Manage,
+    Localization,
     Tour,
     Download,
     Backup,
@@ -51,9 +56,10 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Home,
         Self::Manage,
+        Self::Localization,
         Self::Tour,
         Self::Download,
         Self::Backup,
@@ -65,6 +71,7 @@ impl Page {
         match self {
             Self::Home => "首页",
             Self::Manage => "管理",
+            Self::Localization => "汉化",
             Self::Tour => "游览",
             Self::Download => "下载",
             Self::About => "关于",
@@ -77,6 +84,7 @@ impl Page {
         match self {
             Self::Home => "home",
             Self::Manage => "manage",
+            Self::Localization => "localization",
             Self::Tour => "tour",
             Self::Download => "download",
             Self::About => "about",
@@ -89,6 +97,7 @@ impl Page {
         match self {
             Self::Home => NavIcon::Home,
             Self::Manage => NavIcon::Manage,
+            Self::Localization => NavIcon::Localize,
             Self::Tour => NavIcon::Tour,
             Self::Download => NavIcon::Download,
             Self::About => NavIcon::About,
@@ -101,12 +110,21 @@ impl Page {
         match self {
             Self::Home => 0,
             Self::Manage => 1,
-            Self::Tour => 2,
-            Self::Download => 3,
-            Self::Backup => 4,
-            Self::About => 5,
-            Self::Settings => 6,
+            Self::Localization => 2,
+            Self::Tour => 3,
+            Self::Download => 4,
+            Self::Backup => 5,
+            Self::About => 6,
+            Self::Settings => 7,
         }
+    }
+}
+
+fn navigation_metrics(sidebar_height: f32) -> (f32, f32) {
+    if sidebar_height < NAV_COMPACT_THRESHOLD {
+        (NAV_COMPACT_ITEM_HEIGHT, NAV_COMPACT_ITEM_GAP)
+    } else {
+        (NAV_ITEM_HEIGHT, NAV_ITEM_GAP)
     }
 }
 
@@ -312,6 +330,8 @@ pub struct LmmApp {
     next_smapi_scan: Option<Instant>,
     browse: BrowseState,
     nexus_key: NexusKeySettings,
+    ai_settings: AiSettings,
+    localization: LocalizationManager,
     downloads: DownloadManager,
     mods: ModManager,
 }
@@ -335,6 +355,7 @@ impl LmmApp {
             stardew::detect_stardew_path().map(|path| path.to_string_lossy().into_owned());
         let mut app = Self::from_paths(config_file, auto_detected, manual_path);
         app.nexus_key = NexusKeySettings::load_from_disk();
+        app.ai_settings = AiSettings::load_from_disk();
         nxm::set_repaint_handler({
             let ctx = cc.egui_ctx.clone();
             move || ctx.request_repaint()
@@ -374,6 +395,8 @@ impl LmmApp {
             next_smapi_scan: None,
             browse: BrowseState::default(),
             nexus_key: NexusKeySettings::default(),
+            ai_settings: AiSettings::default(),
+            localization: LocalizationManager::default(),
             downloads: DownloadManager::default(),
             mods: ModManager::default(),
         };
@@ -742,7 +765,8 @@ impl LmmApp {
             Color32::from_rgb(111, 124, 153),
         );
 
-        let item_size = vec2(rect.width() - NAV_SIDE_MARGIN * 2.0, NAV_ITEM_HEIGHT);
+        let (item_height, item_gap) = navigation_metrics(rect.height());
+        let item_size = vec2(rect.width() - NAV_SIDE_MARGIN * 2.0, item_height);
         let mut y = rect.top() + NAV_START_Y;
 
         for page in Page::ALL {
@@ -855,7 +879,7 @@ impl LmmApp {
                 text_color,
             );
 
-            y += NAV_ITEM_HEIGHT + NAV_ITEM_GAP;
+            y += item_height + item_gap;
         }
     }
 
@@ -1311,7 +1335,7 @@ impl LmmApp {
                         );
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new("管理游戏目录、SMAPI 与 Nexus 配置。")
+                            RichText::new("管理游戏目录、SMAPI、Nexus 与 AI 翻译接口配置。")
                                 .font(theme::regular(14.0))
                                 .color(theme::TEXT_SECONDARY),
                         );
@@ -1502,6 +1526,8 @@ impl LmmApp {
                         ui.add_space(if compact { 10.0 } else { 16.0 });
                         self.smapi_card(ui, compact, &mut smapi_action);
                         ui.add_space(if compact { 10.0 } else { 18.0 });
+                        self.ai_settings.show(ui, compact);
+                        ui.add_space(if compact { 10.0 } else { 18.0 });
                     });
             },
         );
@@ -1653,6 +1679,7 @@ impl LmmApp {
         let ctx = ui.ctx().clone();
         self.poll_installer(&ctx);
         self.poll_smapi_change(&ctx);
+        self.localization.pump(&ctx);
         let saved_key = self.nexus_key.saved_key().map(str::to_owned);
         if self.downloads.pump(&ctx, saved_key.as_deref()) {
             self.current = Page::Download;
@@ -1684,6 +1711,16 @@ impl LmmApp {
                     Page::Home => self.home(ui, rect),
                     Page::Manage => {
                         if self.manage(ui, rect) {
+                            self.current = Page::Settings;
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    Page::Localization => {
+                        let ai_config = self.ai_settings.saved_config();
+                        if self
+                            .localization
+                            .show(ui, rect, ai_config.as_ref(), &mut self.mods)
+                        {
                             self.current = Page::Settings;
                             ui.ctx().request_repaint();
                         }
@@ -2089,9 +2126,19 @@ mod tests {
         events: Vec<Event>,
         time: f64,
     ) -> Vec<String> {
+        run_frame_with_height(ctx, app, events, time, 1000.0)
+    }
+
+    fn run_frame_with_height(
+        ctx: &egui::Context,
+        app: &mut LmmApp,
+        events: Vec<Event>,
+        time: f64,
+        height: f32,
+    ) -> Vec<String> {
         let input = RawInput {
             // 使用较高的测试视口，让设置页三张卡片都完整渲染；窗口布局另有截图验证。
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120.0, 1000.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120.0, height))),
             events,
             time: Some(time),
             ..Default::default()
@@ -2134,11 +2181,10 @@ mod tests {
     }
 
     fn nav_center(page: Page) -> Pos2 {
+        let (item_height, item_gap) = navigation_metrics(1000.0);
         pos2(
             theme::SIDEBAR_WIDTH / 2.0,
-            NAV_START_Y
-                + page.index() as f32 * (NAV_ITEM_HEIGHT + NAV_ITEM_GAP)
-                + NAV_ITEM_HEIGHT / 2.0,
+            NAV_START_Y + page.index() as f32 * (item_height + item_gap) + item_height / 2.0,
         )
     }
 
@@ -2147,8 +2193,67 @@ mod tests {
         let labels: Vec<&str> = Page::ALL.iter().map(|page| page.label()).collect();
         assert_eq!(
             labels,
-            ["首页", "管理", "游览", "下载", "备份", "关于", "设置"]
+            [
+                "首页", "管理", "汉化", "游览", "下载", "备份", "关于", "设置"
+            ]
         );
+    }
+
+    #[test]
+    fn compact_navigation_fits_all_pages_above_the_footer() {
+        let (item_height, item_gap) = navigation_metrics(600.0);
+        let last_bottom =
+            NAV_START_Y + (Page::ALL.len() - 1) as f32 * (item_height + item_gap) + item_height;
+        assert!(
+            last_bottom <= 600.0 - 62.0 - 10.0,
+            "last nav item bottom = {last_bottom}"
+        );
+    }
+
+    #[test]
+    fn localization_page_is_reachable_from_navigation_and_offers_scan() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut app = LmmApp::default();
+        run_frame(&ctx, &mut app, Vec::new(), 0.0);
+        click_at(&ctx, &mut app, nav_center(Page::Localization), 0.5);
+        assert_eq!(app.current_page(), Page::Localization);
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 1.0);
+        for expected in ["汉化", "扫描模组 i18n", "扫描模组", "尚未配置 AI 翻译接口"]
+        {
+            assert!(
+                texts.iter().any(|text| text.contains(expected)),
+                "missing {expected:?} in {texts:#?}"
+            );
+        }
+        assert!(texts.iter().any(|text| text.starts_with("尚未扫描")));
+        assert!(!texts.iter().any(|text| text == "欢迎使用"));
+    }
+
+    #[test]
+    fn settings_page_includes_ai_translation_interface_configuration() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut app = LmmApp {
+            current: Page::Settings,
+            ..LmmApp::default()
+        };
+        let texts = run_frame_with_height(&ctx, &mut app, Vec::new(), 0.0, 2400.0);
+        for expected in [
+            "AI 翻译接口",
+            "接口类型",
+            "OpenAI 兼容",
+            "Anthropic 兼容",
+            "接口地址（Base URL）",
+            "模型名称",
+            "API Key",
+            "保存 AI 配置",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:#?}"
+            );
+        }
     }
 
     #[test]
@@ -2319,7 +2424,7 @@ mod tests {
         assert!(!blank_texts.iter().any(|text| text == "欢迎使用"));
         assert!(!blank_texts.iter().any(|text| text == "祝您游玩愉快！"));
 
-        // 第 5 项是“备份”，第 6 项是“关于”。
+        // “备份”和“关于”位于导航的后半段。
         click_at(&ctx, &mut app, nav_center(Page::Backup), 2.5);
         assert_eq!(app.current_page(), Page::Backup);
         click_at(&ctx, &mut app, nav_center(Page::About), 3.0);

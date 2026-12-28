@@ -41,6 +41,7 @@ const MOD_COVER_ASPECT: f32 = 16.0 / 9.0;
 const MOD_SEARCH_HEIGHT: f32 = 38.0;
 const MODS_SEARCH_CLEAR_BUTTON_ID: &str = "mods_search_clear_button";
 const MODS_EMPTY_SEARCH_CLEAR_BUTTON_ID: &str = "mods_search_empty_clear_button";
+const MODS_IMPORT_LOCAL_BUTTON_ID: &str = "mods_import_local_button";
 pub(crate) const MODS_SEARCH_INPUT_ID: &str = "mods_search_input";
 
 fn store_version() -> u32 {
@@ -462,14 +463,14 @@ impl ModLibrary {
 
     fn import_archive(&mut self, archive_path: &Path) -> Result<String, String> {
         let archive_path = fs::canonicalize(archive_path)
-            .map_err(|error| format!("无法找到下载的模组压缩包：{error}"))?;
+            .map_err(|error| format!("无法找到模组压缩包：{error}"))?;
         if !archive_path.is_file() {
-            return Err("下载的模组包不是文件。".to_owned());
+            return Err("模组压缩包不是文件。".to_owned());
         }
         let source_archive = archive_path
             .file_name()
             .and_then(|name| name.to_str())
-            .ok_or_else(|| "无法读取下载的模组包名称。".to_owned())?
+            .ok_or_else(|| "无法读取模组压缩包名称。".to_owned())?
             .to_owned();
         if self
             .store
@@ -2154,6 +2155,7 @@ enum ModAction {
     None,
     Import(PathBuf),
     ImportAll,
+    ImportLocal,
     Enable(u64),
     Disable(u64),
     Remove(u64),
@@ -2316,11 +2318,24 @@ impl ModManager {
                     .show(ui, |ui| {
                         ui.set_width(width);
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(
-                            RichText::new("管理")
-                                .font(theme::bold(30.0))
-                                .color(theme::TEXT_PRIMARY),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("管理")
+                                    .font(theme::bold(30.0))
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if action_button(
+                                    ui,
+                                    Id::unique(MODS_IMPORT_LOCAL_BUTTON_ID),
+                                    "导入模组",
+                                    ButtonKind::Primary,
+                                    true,
+                                ) {
+                                    action = ModAction::ImportLocal;
+                                }
+                            });
+                        });
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new("模组库保存完整文件和配置，游戏 Mods 只使用目录联接。")
@@ -2358,6 +2373,7 @@ impl ModManager {
 
         if action != ModAction::None {
             self.handle_action(action, game_dir);
+            ui.ctx().request_repaint();
         }
     }
 
@@ -2460,6 +2476,7 @@ impl ModManager {
                     .collect();
                 self.import_paths(&paths, true);
             }
+            ModAction::ImportLocal => self.pick_local_archive(),
             ModAction::Enable(id) => {
                 if game_process_running() {
                     self.notice = Some((
@@ -2546,6 +2563,49 @@ impl ModManager {
     }
 
     fn import_paths(&mut self, paths: &[PathBuf], all: bool) {
+        let (text, color) = self.import_paths_summary(paths, all);
+        self.pending_notice = Some((text, color));
+    }
+
+    fn pick_local_archive(&mut self) {
+        let initial = self
+            .library
+            .as_ref()
+            .map(|library| {
+                if library.downloads_dir.is_dir() {
+                    library.downloads_dir.clone()
+                } else {
+                    library.root.clone()
+                }
+            })
+            .unwrap_or_default();
+        match crate::file_dialog::pick_zip_file(
+            &initial,
+            "选择要导入的模组压缩包",
+            "SMAPI 模组压缩包",
+        ) {
+            Ok(Some(path)) => self.import_local_archive(&path),
+            Ok(None) => {}
+            Err(error) => {
+                self.notice = Some((
+                    format!("无法打开模组压缩包选择窗口：{error}"),
+                    theme::DANGER,
+                ));
+            }
+        }
+    }
+
+    fn import_local_archive(&mut self, path: &Path) {
+        self.ensure_loaded();
+        if let Some(error) = &self.load_error {
+            self.notice = Some((format!("导入失败：{error}"), theme::DANGER));
+            return;
+        }
+        let (text, color) = self.import_paths_summary(&[path.to_path_buf()], false);
+        self.notice = Some((text, color));
+    }
+
+    fn import_paths_summary(&mut self, paths: &[PathBuf], all: bool) -> (String, Color32) {
         let mut imported = 0usize;
         let mut imported_names = Vec::new();
         let mut failures = Vec::new();
@@ -2568,17 +2628,17 @@ impl ModManager {
         }
         if failures.is_empty() {
             if imported == 0 {
-                self.pending_notice = Some(("没有可导入的模组压缩包。".to_owned(), theme::WARNING));
+                ("没有可导入的模组压缩包。".to_owned(), theme::WARNING)
             } else if all {
-                self.pending_notice = Some((
+                (
                     format!("已把 {imported} 个模组包导入模组库。"),
                     theme::SUCCESS,
-                ));
+                )
             } else {
-                self.pending_notice = Some((
+                (
                     format!("已把“{}”导入模组库。", imported_names.join("、")),
                     theme::SUCCESS,
-                ));
+                )
             }
         } else {
             let summary = if imported > 0 {
@@ -2590,7 +2650,7 @@ impl ModManager {
             } else {
                 format!("导入失败：{}", failures.join("；"))
             };
-            self.pending_notice = Some((summary, theme::DANGER));
+            (summary, theme::DANGER)
         }
     }
 }
@@ -4465,6 +4525,7 @@ mod tests {
         let texts = run_mods_frame(&ctx, &mut manager, &game);
         for expected in [
             "管理",
+            "导入模组",
             "模组库",
             "配置保留",
             "Demo Mod",
@@ -4499,11 +4560,67 @@ mod tests {
             ctx.read_response(Id::unique("mods_open_game_mods_folder"))
                 .is_some()
         );
+        assert!(
+            ctx.read_response(Id::unique(MODS_IMPORT_LOCAL_BUTTON_ID))
+                .is_some()
+        );
         assert!(ctx.read_response(Id::unique(("mods_remove", 1))).is_some());
         assert!(
             ctx.read_response(Id::unique(("mods_import", "Second Mod-2.zip")))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn manage_page_imports_a_local_mod_archive_with_feedback() {
+        let temp = TempDir::new("manage-local-import");
+        let manager_root = temp.0.join("LMManager");
+        fs::create_dir_all(&manager_root).expect("create manager root");
+        let archive = temp.0.join("user-downloads").join("Local Mod-1.0.zip");
+        write_demo_archive(&archive, "LocalMod", "Local Mod", "Example.LocalMod");
+        let game = fake_game(&temp);
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut manager = ModManager::from_root(manager_root);
+        let texts = run_mods_frame(&ctx, &mut manager, &game);
+        assert!(texts.iter().any(|text| text == "导入模组"));
+        let button = ctx
+            .read_response(Id::unique(MODS_IMPORT_LOCAL_BUTTON_ID))
+            .expect("local import button");
+        assert!(button.rect.is_positive());
+
+        manager.import_local_archive(&archive);
+        let texts = run_mods_frame_events(&ctx, &mut manager, &game, Vec::new(), 0.5);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "已把“Local Mod”导入模组库。"),
+            "unexpected import feedback: {texts:#?}"
+        );
+        assert!(texts.iter().any(|text| text == "Local Mod"));
+        assert_eq!(manager.package_count().expect("package count"), 1);
+        let library = manager.library.as_ref().expect("library");
+        assert!(!library.store.packages[0].enabled);
+        assert!(
+            library.store.packages[0]
+                .components
+                .iter()
+                .all(|component| component.link_name.is_none())
+        );
+        assert!(!game.join("Mods").exists());
+        assert!(archive.exists(), "original local archive remains");
+
+        let broken = temp.0.join("user-downloads").join("broken.zip");
+        fs::write(&broken, b"not a zip").expect("write broken archive");
+        manager.import_local_archive(&broken);
+        let texts = run_mods_frame_events(&ctx, &mut manager, &game, Vec::new(), 0.8);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.starts_with("导入失败：broken.zip：")),
+            "unexpected import error: {texts:#?}"
+        );
+        assert_eq!(manager.package_count().expect("package count"), 1);
     }
 
     #[test]

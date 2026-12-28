@@ -5,6 +5,7 @@ mod backup;
 mod browse;
 mod config;
 mod downloads;
+mod file_dialog;
 mod icons;
 mod installer;
 mod localize;

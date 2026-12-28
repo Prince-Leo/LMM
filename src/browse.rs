@@ -1900,7 +1900,7 @@ fn status_line(ui: &mut Ui, text: &str, color: Color32) {
     });
 }
 
-fn link_label(ui: &mut Ui, text: &str, color: Color32) -> bool {
+pub(crate) fn link_label(ui: &mut Ui, text: &str, color: Color32) -> bool {
     ui.add(
         Label::new(
             RichText::new(text)

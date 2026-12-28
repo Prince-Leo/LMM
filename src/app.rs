@@ -12,6 +12,7 @@ use eframe::egui::{
 
 use crate::icons::{self, NavIcon};
 use crate::{
+    about::AboutPage,
     backup::BackupManager,
     browse::{BrowseState, NexusKeySettings},
     config,
@@ -333,6 +334,7 @@ pub struct LmmApp {
     nexus_key: NexusKeySettings,
     ai_settings: AiSettings,
     localization: LocalizationManager,
+    about: AboutPage,
     backup: BackupManager,
     downloads: DownloadManager,
     mods: ModManager,
@@ -399,6 +401,7 @@ impl LmmApp {
             nexus_key: NexusKeySettings::default(),
             ai_settings: AiSettings::default(),
             localization: LocalizationManager::default(),
+            about: AboutPage::default(),
             backup: BackupManager::default(),
             downloads: DownloadManager::default(),
             mods: ModManager::default(),
@@ -1751,9 +1754,8 @@ impl LmmApp {
                         }
                     }
                     Page::Backup => self.backup.show(ui, rect, &mut self.mods),
-                    _ => {}
+                    Page::About => self.about.show(ui, rect),
                 }
-                // 关于页目前保持空白，仅保留背景。
             });
     }
 }
@@ -2261,6 +2263,53 @@ mod tests {
                 "missing {expected:?} in {texts:#?}"
             );
         }
+        assert!(!texts.iter().any(|text| text == "欢迎使用"));
+    }
+
+    #[test]
+    fn about_page_shows_version_capabilities_and_data_directory() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut app = LmmApp {
+            current: Page::About,
+            ..LmmApp::default()
+        };
+        let texts = run_frame_with_height(&ctx, &mut app, Vec::new(), 0.0, 1400.0);
+        for expected in [
+            "关于",
+            "LMM",
+            "星露谷模组管理器",
+            "能做什么",
+            "模组库管理",
+            "下载与导入",
+            "备份与恢复",
+            "AI 汉化",
+            "数据留在本机",
+            "打开数据文件夹",
+            "制作与技术",
+            "Noto Sans SC · SIL OFL 1.1",
+            "SMAPI 官网 ↗",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:#?}"
+            );
+        }
+        let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        assert!(
+            texts.iter().any(|text| text == &version),
+            "missing version {version:?} in {texts:#?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Rust · eframe / egui"))
+        );
+        assert!(texts.iter().any(|text| text.contains("LMManager")));
+        assert!(
+            ctx.read_response(Id::unique(crate::about::OPEN_DATA_FOLDER_BUTTON_ID))
+                .is_some()
+        );
         assert!(!texts.iter().any(|text| text == "欢迎使用"));
     }
 

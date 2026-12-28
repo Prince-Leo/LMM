@@ -875,7 +875,9 @@ impl LmmApp {
         let has_smapi = self.smapi.as_ref().is_some_and(|info| info.installed);
         if has_game && has_smapi {
             if let Some(game_dir) = self.applied_path.as_deref() {
-                self.mods.show(ui, rect, Path::new(game_dir));
+                let key = self.nexus_key.saved_key().map(str::to_owned);
+                self.mods
+                    .show(ui, rect, Path::new(game_dir), key.as_deref());
             }
             return false;
         }

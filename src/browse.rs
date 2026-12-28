@@ -967,7 +967,7 @@ enum CoverEntry {
 }
 
 #[derive(Clone, Copy)]
-enum CoverState<'a> {
+pub(crate) enum CoverState<'a> {
     Ready(&'a TextureHandle),
     Loading,
     Unavailable,
@@ -1728,6 +1728,44 @@ fn fetch_cover_image(url: &str) -> Result<ColorImage, String> {
     decode_cover(&bytes)
 }
 
+#[derive(Deserialize)]
+struct NexusModCoverResponse {
+    #[serde(default)]
+    picture_url: Option<String>,
+    #[serde(default)]
+    thumbnail_url: Option<String>,
+}
+
+/// 按 Nexus 模组尾号读取封面地址并解码。管理页用它异步补充本地模组包的封面。
+pub(crate) fn fetch_nexus_mod_cover(mod_id: u64, key: &str) -> Result<ColorImage, String> {
+    let url = format!("{API_BASE}/games/{STARDEW_DOMAIN}/mods/{mod_id}.json");
+    let mut response = http_agent()
+        .get(&url)
+        .header("apikey", key)
+        .header("Accept", "application/json")
+        .call()
+        .map_err(|error| match error {
+            ureq::Error::StatusCode(401 | 403) => "Nexus API Key 无效或无权读取封面。",
+            ureq::Error::StatusCode(404) => "Nexus 未找到对应的模组封面。",
+            ureq::Error::StatusCode(429) => "Nexus 请求过于频繁，暂时无法读取封面。",
+            _ => "读取 Nexus 模组信息失败，暂时无法加载封面。",
+        })?;
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(1024 * 1024)
+        .read_to_string()
+        .map_err(|_| "读取 Nexus 模组信息失败，暂时无法加载封面。".to_owned())?;
+    let info: NexusModCoverResponse =
+        serde_json::from_str(&body).map_err(|_| "解析 Nexus 模组封面信息失败。".to_owned())?;
+    let cover_url = info
+        .picture_url
+        .or(info.thumbnail_url)
+        .filter(|url| is_trusted_cover_url(url))
+        .ok_or_else(|| "Nexus 没有返回可用的模组封面。".to_owned())?;
+    fetch_cover_image(&cover_url)
+}
+
 fn decode_cover(bytes: &[u8]) -> Result<ColorImage, String> {
     let image = image::load_from_memory(bytes).map_err(|error| format!("解码封面失败：{error}"))?;
     let thumbnail = if image.width() > 640 || image.height() > 360 {
@@ -1746,7 +1784,7 @@ fn decode_cover(bytes: &[u8]) -> Result<ColorImage, String> {
     ))
 }
 
-fn cover_uv(texture_size: Vec2, target_aspect: f32) -> Rect {
+pub(crate) fn cover_uv(texture_size: Vec2, target_aspect: f32) -> Rect {
     if texture_size.x <= 0.0 || texture_size.y <= 0.0 || target_aspect <= 0.0 {
         return Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
     }

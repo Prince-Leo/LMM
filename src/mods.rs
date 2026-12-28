@@ -1,21 +1,25 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher},
     fs::{self, File},
+    hash::{Hash, Hasher},
     io::{self, Read},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    process::Command,
+    sync::mpsc::{self, Receiver, TryRecvError},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use eframe::egui::{
-    Align, Color32, Id, Label, Layout, Rect, RichText, ScrollArea, Sense, Stroke, TextWrapMode, Ui,
+    self, Align, Color32, ColorImage, CornerRadius, CursorIcon, Id, Label, Layout, Rect, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, TextWrapMode, TextureHandle, TextureOptions, Ui,
     UiBuilder, pos2, vec2,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     app::{ButtonKind, action_button, pill_badge, settings_card_frame},
-    browse::small_button,
-    config, theme,
+    browse::{CoverState, cover_uv, fetch_nexus_mod_cover, small_button},
+    config, icons, theme,
 };
 
 const STORE_FILE: &str = "mods.json";
@@ -23,6 +27,10 @@ const LIBRARY_DIR_NAME: &str = "Mods";
 const MANIFEST_FILE: &str = "manifest.json";
 const MAX_ARCHIVE_ENTRIES: usize = 50_000;
 const MAX_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MOD_COVER_CACHE_CAPACITY: usize = 48;
+const MOD_COVER_MAX_ACTIVE: usize = 4;
+const MOD_GRID_GAP: f32 = 16.0;
+const MOD_COVER_ASPECT: f32 = 16.0 / 9.0;
 
 fn store_version() -> u32 {
     1
@@ -41,6 +49,8 @@ struct ModComponent {
     unique_id: String,
     #[serde(default)]
     link_name: Option<String>,
+    #[serde(default)]
+    nexus_mod_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,6 +130,42 @@ struct SmapiManifest {
         default
     )]
     unique_id: String,
+    #[serde(
+        rename = "UpdateKeys",
+        alias = "updateKeys",
+        default,
+        deserialize_with = "deserialize_update_keys"
+    )]
+    update_keys: Vec<String>,
+}
+
+fn deserialize_update_keys<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum UpdateKeys {
+        Many(Vec<String>),
+        One(String),
+    }
+
+    Ok(match Option::<UpdateKeys>::deserialize(deserializer)? {
+        Some(UpdateKeys::Many(keys)) => keys,
+        Some(UpdateKeys::One(key)) => vec![key],
+        None => Vec::new(),
+    })
+}
+
+fn nexus_mod_id_from_update_keys(keys: &[String]) -> Option<u64> {
+    keys.iter().find_map(|key| {
+        let (provider, value) = key.trim().split_once(':')?;
+        if !provider.eq_ignore_ascii_case("nexus") {
+            return None;
+        }
+        let value = value.trim().split(':').next()?;
+        value.parse::<u64>().ok().filter(|id| *id > 0)
+    })
 }
 
 #[derive(Debug)]
@@ -148,13 +194,47 @@ impl ModLibrary {
             }
         };
         store.normalize()?;
-        Ok(Self {
+        let mut library = Self {
             root: root.to_path_buf(),
             library_dir: root.join(LIBRARY_DIR_NAME),
             downloads_dir: root.join("Downloads"),
             store_path,
             store,
-        })
+        };
+        library.hydrate_nexus_ids();
+        Ok(library)
+    }
+
+    /// 旧版本导入的模组记录里没有封面信息，加载时从 manifest.json 补齐 Nexus 尾号。
+    fn hydrate_nexus_ids(&mut self) {
+        let library_dir = self.library_dir.clone();
+        let mut changed = false;
+        for package in &mut self.store.packages {
+            let package_dir = library_dir.join(package.id.to_string());
+            for component in &mut package.components {
+                if component.nexus_mod_id.is_some() {
+                    continue;
+                }
+                let directory = if component.relative_dir.is_empty() {
+                    package_dir.clone()
+                } else {
+                    package_dir.join(&component.relative_dir)
+                };
+                let Ok(Some(manifest_path)) = find_manifest_file(&directory) else {
+                    continue;
+                };
+                let Ok(manifest) = read_smapi_manifest(&manifest_path) else {
+                    continue;
+                };
+                if let Some(id) = nexus_mod_id_from_update_keys(&manifest.update_keys) {
+                    component.nexus_mod_id = Some(id);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let _ = self.save_store(&self.store);
+        }
     }
 
     fn save_store(&self, store: &ModStore) -> Result<(), String> {
@@ -288,13 +368,18 @@ impl ModLibrary {
             }
             let components: Vec<ModComponent> = discovered
                 .into_iter()
-                .map(|component| ModComponent {
-                    relative_dir: component.relative_dir,
-                    name: component.manifest.name,
-                    version: component.manifest.version,
-                    author: component.manifest.author,
-                    unique_id: component.manifest.unique_id,
-                    link_name: None,
+                .map(|component| {
+                    let nexus_mod_id =
+                        nexus_mod_id_from_update_keys(&component.manifest.update_keys);
+                    ModComponent {
+                        relative_dir: component.relative_dir,
+                        name: component.manifest.name,
+                        version: component.manifest.version,
+                        author: component.manifest.author,
+                        unique_id: component.manifest.unique_id,
+                        link_name: None,
+                        nexus_mod_id,
+                    }
                 })
                 .collect();
             let first = &components[0];
@@ -625,10 +710,7 @@ fn discover_components_in(
     components: &mut Vec<DiscoveredComponent>,
 ) -> Result<(), String> {
     if let Some(manifest_path) = find_manifest_file(directory)? {
-        let text = fs::read_to_string(&manifest_path)
-            .map_err(|error| format!("无法读取 {}：{error}", manifest_path.display()))?;
-        let manifest: SmapiManifest = serde_json::from_str(&strip_jsonc(&text))
-            .map_err(|error| format!("无法解析 {}：{error}", manifest_path.display()))?;
+        let manifest = read_smapi_manifest(&manifest_path)?;
         if manifest.name.trim().is_empty() {
             return Err(format!("{} 缺少模组名称。", manifest_path.display()));
         }
@@ -647,6 +729,7 @@ fn discover_components_in(
                 author: manifest.author.trim().to_owned(),
                 version: manifest.version.trim().to_owned(),
                 unique_id: manifest.unique_id.trim().to_owned(),
+                update_keys: manifest.update_keys,
             },
         });
         return Ok(());
@@ -692,6 +775,13 @@ fn find_manifest_file(directory: &Path) -> Result<Option<PathBuf>, String> {
         }
     }
     Ok(None)
+}
+
+fn read_smapi_manifest(path: &Path) -> Result<SmapiManifest, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|error| format!("无法读取 {}：{error}", path.display()))?;
+    serde_json::from_str(&strip_jsonc(&text))
+        .map_err(|error| format!("无法解析 {}：{error}", path.display()))
 }
 
 /// SMAPI 允许在 manifest.json 中使用注释，而 serde_json 只接受严格 JSON。
@@ -1067,6 +1157,137 @@ fn game_process_running() -> bool {
     false
 }
 
+fn open_in_file_manager(folder: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    let mut command = Command::new("explorer.exe");
+    #[cfg(target_os = "macos")]
+    let mut command = Command::new("open");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = Command::new("xdg-open");
+    #[cfg(not(any(unix, windows)))]
+    return Err("当前系统不支持自动打开文件夹，请手动打开模组库目录。".to_owned());
+    #[cfg(any(unix, windows))]
+    {
+        command
+            .arg(folder)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("无法打开模组文件夹 {}：{error}", folder.display()))
+    }
+}
+
+enum ModCoverEntry {
+    Loading(Receiver<Result<ColorImage, String>>),
+    Ready(TextureHandle),
+    Failed,
+}
+
+#[derive(Default)]
+struct ModCoverCache {
+    entries: HashMap<u64, ModCoverEntry>,
+    order: VecDeque<u64>,
+    key_fingerprint: u64,
+    has_key: bool,
+}
+
+impl ModCoverCache {
+    fn set_key(&mut self, key: Option<&str>) {
+        let has_key = key.is_some();
+        let fingerprint = key.map_or(0, |value| {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        });
+        if has_key != self.has_key || fingerprint != self.key_fingerprint {
+            self.entries.clear();
+            self.order.clear();
+            self.key_fingerprint = fingerprint;
+            self.has_key = has_key;
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        let mut pending = false;
+        for (mod_id, entry) in &mut self.entries {
+            let ModCoverEntry::Loading(receiver) = entry else {
+                continue;
+            };
+            match receiver.try_recv() {
+                Ok(Ok(image)) => {
+                    let name = format!("lmm-mod-cover:{mod_id}");
+                    *entry =
+                        ModCoverEntry::Ready(ctx.load_texture(name, image, TextureOptions::LINEAR));
+                }
+                Ok(Err(_)) => *entry = ModCoverEntry::Failed,
+                Err(TryRecvError::Empty) => pending = true,
+                Err(TryRecvError::Disconnected) => *entry = ModCoverEntry::Failed,
+            }
+        }
+        if pending {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+    }
+
+    fn prefetch(&mut self, ctx: &egui::Context, mod_ids: &[u64], key: Option<&str>) {
+        let Some(key) = key else {
+            return;
+        };
+        let mut active = self
+            .entries
+            .values()
+            .filter(|entry| matches!(entry, ModCoverEntry::Loading(_)))
+            .count();
+        let mut spawned = false;
+        for mod_id in mod_ids {
+            if active >= MOD_COVER_MAX_ACTIVE {
+                break;
+            }
+            if self.entries.contains_key(mod_id) {
+                continue;
+            }
+            if self.entries.len() >= MOD_COVER_CACHE_CAPACITY {
+                self.evict_one();
+            }
+            let key_for_thread = key.to_owned();
+            let mod_id_for_thread = *mod_id;
+            let (sender, receiver) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = sender.send(fetch_nexus_mod_cover(mod_id_for_thread, &key_for_thread));
+            });
+            self.entries
+                .insert(*mod_id, ModCoverEntry::Loading(receiver));
+            self.order.push_back(*mod_id);
+            active += 1;
+            spawned = true;
+        }
+        if spawned {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+    }
+
+    fn state(&self, mod_id: Option<u64>, key_available: bool) -> CoverState<'_> {
+        if !key_available {
+            return CoverState::Unavailable;
+        }
+        let Some(mod_id) = mod_id else {
+            return CoverState::Unavailable;
+        };
+        match self.entries.get(&mod_id) {
+            Some(ModCoverEntry::Ready(texture)) => CoverState::Ready(texture),
+            Some(ModCoverEntry::Loading(_)) | None => CoverState::Loading,
+            Some(ModCoverEntry::Failed) => CoverState::Unavailable,
+        }
+    }
+
+    fn evict_one(&mut self) {
+        while let Some(oldest) = self.order.pop_front() {
+            if self.entries.remove(&oldest).is_some() {
+                break;
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ModManager {
     root: Option<PathBuf>,
@@ -1076,6 +1297,7 @@ pub struct ModManager {
     candidate_error: Option<String>,
     candidates: Vec<PendingArchive>,
     notice: Option<(String, Color32)>,
+    covers: ModCoverCache,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1086,6 +1308,7 @@ enum ModAction {
     Enable(u64),
     Disable(u64),
     Remove(u64),
+    OpenFolder(u64),
 }
 
 impl ModManager {
@@ -1134,9 +1357,20 @@ impl ModManager {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, rect: Rect, game_dir: &Path) {
+    pub fn show(&mut self, ui: &mut Ui, rect: Rect, game_dir: &Path, key: Option<&str>) {
         self.ensure_loaded();
         self.refresh_candidates();
+        self.covers.set_key(key);
+        self.covers.poll(ui.ctx());
+        if let Some(library) = self.library.as_ref() {
+            let cover_ids: Vec<u64> = library
+                .store
+                .packages
+                .iter()
+                .filter_map(package_cover_mod_id)
+                .collect();
+            self.covers.prefetch(ui.ctx(), &cover_ids, key);
+        }
 
         let compact = rect.height() < 660.0 || rect.width() < 720.0;
         let side_padding = if rect.width() < 620.0 { 24.0 } else { 40.0 };
@@ -1194,7 +1428,14 @@ impl ModManager {
                             status_line(ui, error, theme::DANGER);
                         }
                         ui.add_space(16.0);
-                        library_section(ui, library, compact, &mut action);
+                        library_section(
+                            ui,
+                            library,
+                            &self.covers,
+                            key.is_some(),
+                            compact,
+                            &mut action,
+                        );
                         ui.add_space(18.0);
                         candidates_section(ui, &self.candidates, compact, &mut action);
                         ui.add_space(6.0);
@@ -1268,6 +1509,26 @@ impl ModManager {
                             ));
                         }
                         Err(error) => self.notice = Some((error, theme::DANGER)),
+                    }
+                }
+            }
+            ModAction::OpenFolder(id) => {
+                let folder = self
+                    .library
+                    .as_ref()
+                    .and_then(|library| package_library_directory(library, id));
+                match folder {
+                    Some(folder) if folder.is_dir() => {
+                        if let Err(error) = open_in_file_manager(&folder) {
+                            self.notice = Some((error, theme::DANGER));
+                        }
+                    }
+                    _ => {
+                        self.notice = Some((
+                            "没有找到这个模组在模组库中的文件夹，可能已被手动移动或删除。"
+                                .to_owned(),
+                            theme::DANGER,
+                        ));
                     }
                 }
             }
@@ -1435,7 +1696,38 @@ fn path_line(ui: &mut Ui, label: &str, path: &Path) {
     );
 }
 
-fn library_section(ui: &mut Ui, library: &ModLibrary, compact: bool, action: &mut ModAction) {
+fn package_cover_mod_id(package: &ModPackage) -> Option<u64> {
+    package
+        .components
+        .iter()
+        .find_map(|component| component.nexus_mod_id)
+}
+
+fn package_library_directory(library: &ModLibrary, id: u64) -> Option<PathBuf> {
+    let package = library
+        .store
+        .packages
+        .iter()
+        .find(|package| package.id == id)?;
+    if package.components.len() == 1 {
+        Some(component_directory(
+            &library.library_dir,
+            package,
+            &package.components[0],
+        ))
+    } else {
+        Some(library.library_dir.join(package.id.to_string()))
+    }
+}
+
+fn library_section(
+    ui: &mut Ui,
+    library: &ModLibrary,
+    covers: &ModCoverCache,
+    has_key: bool,
+    compact: bool,
+    action: &mut ModAction,
+) {
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("已导入的模组")
@@ -1471,42 +1763,161 @@ fn library_section(ui: &mut Ui, library: &ModLibrary, compact: bool, action: &mu
         });
         return;
     }
-    for package in library.store.packages.iter().rev() {
-        package_card(ui, package, compact, action);
-        ui.add_space(12.0);
+    let columns = mods_grid_columns(ui.available_width());
+    let card_width = mods_grid_card_width(ui.available_width(), columns);
+    let card_height = mods_grid_card_height(card_width);
+    let packages: Vec<&ModPackage> = library.store.packages.iter().rev().collect();
+    for row in packages.chunks(columns) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = MOD_GRID_GAP;
+            for package in row {
+                let cover = covers.state(package_cover_mod_id(package), has_key);
+                package_grid_card(ui, package, cover, card_width, card_height, action);
+            }
+        });
+        ui.add_space(MOD_GRID_GAP);
     }
 }
 
-fn package_card(ui: &mut Ui, package: &ModPackage, compact: bool, action: &mut ModAction) {
-    settings_card_frame(compact).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.add(
-                    Label::new(
-                        RichText::new(&package.name)
-                            .font(theme::bold(17.0))
-                            .color(theme::TEXT_PRIMARY),
+fn mods_grid_columns(width: f32) -> usize {
+    if width >= 720.0 {
+        3
+    } else if width >= 460.0 {
+        2
+    } else {
+        1
+    }
+}
+
+fn mods_grid_card_width(width: f32, columns: usize) -> f32 {
+    let gap_total = MOD_GRID_GAP * columns.saturating_sub(1) as f32;
+    ((width - gap_total) / columns.max(1) as f32)
+        .max(210.0)
+        .floor()
+}
+
+fn mods_grid_card_height(card_width: f32) -> f32 {
+    let inner_width = (card_width - 20.0).max(100.0);
+    let cover_height = (inner_width / MOD_COVER_ASPECT).round();
+    20.0 + cover_height + 10.0 + 42.0 + 2.0 + 18.0 + 2.0 + 18.0 + 10.0 + 42.0
+}
+
+fn package_grid_card(
+    ui: &mut Ui,
+    package: &ModPackage,
+    cover: CoverState<'_>,
+    card_width: f32,
+    card_height: f32,
+    action: &mut ModAction,
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(card_width, card_height), Sense::hover());
+    let hovered = ui.rect_contains_pointer(rect);
+    let hover =
+        ui.ctx()
+            .animate_bool_with_time(Id::unique(("mods_card_hover", package.id)), hovered, 0.12);
+    let fill = theme::mix(theme::CARD_BG, Color32::from_rgb(247, 246, 255), hover);
+    let border = theme::mix(theme::CARD_BORDER, Color32::from_rgb(188, 181, 240), hover);
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(18), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(18),
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+
+    let inner_rect = rect.shrink(10.0);
+    let _ = ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(inner_rect)
+            .layout(Layout::top_down(Align::LEFT)),
+        |ui| {
+            ui.set_width(inner_rect.width());
+            let cover_size = vec2(
+                inner_rect.width(),
+                (inner_rect.width() / MOD_COVER_ASPECT).round(),
+            );
+            let (cover_rect, _) = ui.allocate_exact_size(cover_size, Sense::hover());
+            draw_package_cover(ui, cover_rect, cover);
+
+            let folder_rect = Rect::from_min_size(
+                pos2(cover_rect.right() - 42.0, cover_rect.top() + 8.0),
+                vec2(34.0, 34.0),
+            );
+            let mut overlay = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(cover_rect)
+                    .layout(Layout::top_down(Align::LEFT)),
+            );
+            if overlay
+                .put(
+                    folder_rect,
+                    ModIconButton::folder(Id::unique(("mods_open_folder", package.id))),
+                )
+                .clicked()
+            {
+                *action = ModAction::OpenFolder(package.id);
+            }
+            if !package.enabled {
+                let remove_rect = folder_rect.translate(vec2(-42.0, 0.0));
+                if overlay
+                    .put(
+                        remove_rect,
+                        ModIconButton::remove(Id::unique(("mods_remove", package.id))),
                     )
-                    .wrap_mode(TextWrapMode::Wrap),
-                );
-                let mut details = Vec::new();
-                if !package.version.is_empty() {
-                    details.push(format!("v{}", package.version));
+                    .clicked()
+                {
+                    *action = ModAction::Remove(package.id);
                 }
-                if !package.author.is_empty() {
-                    details.push(package.author.clone());
-                }
-                if !details.is_empty() {
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(details.join(" · "))
-                            .font(theme::regular(12.5))
-                            .color(theme::TEXT_SECONDARY),
+            }
+
+            ui.add_space(10.0);
+            ui.allocate_ui_with_layout(
+                vec2(inner_rect.width(), 42.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.set_width(inner_rect.width());
+                    clamped_text(ui, &package.name, theme::bold(15.5), theme::TEXT_PRIMARY, 2);
+                },
+            );
+            ui.add_space(2.0);
+            let mut meta_parts = Vec::new();
+            if !package.version.is_empty() {
+                meta_parts.push(format!("v{}", package.version));
+            }
+            if !package.author.is_empty() {
+                meta_parts.push(package.author.clone());
+            }
+            ui.allocate_ui_with_layout(
+                vec2(inner_rect.width(), 18.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.set_width(inner_rect.width());
+                    clamped_text(
+                        ui,
+                        &meta_parts.join(" · "),
+                        theme::regular(12.0),
+                        theme::TEXT_SECONDARY,
+                        1,
                     );
-                }
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                },
+            );
+            ui.add_space(2.0);
+            let detail = if package.components.len() == 1 {
+                format!("UniqueID：{}", package.components[0].unique_id)
+            } else {
+                format!("包含 {} 个 SMAPI 模组", package.components.len())
+            };
+            ui.allocate_ui_with_layout(
+                vec2(inner_rect.width(), 18.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.set_width(inner_rect.width());
+                    clamped_text(ui, &detail, theme::regular(11.5), theme::TEXT_MUTED, 1);
+                },
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
                 if package.enabled {
                     pill_badge(
                         ui,
@@ -1524,87 +1935,197 @@ fn package_card(ui: &mut Ui, package: &ModPackage, compact: bool, action: &mut M
                         theme::TEXT_MUTED,
                     );
                 }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if package.enabled {
+                        if action_button(
+                            ui,
+                            Id::unique(("mods_disable", package.id)),
+                            "停用",
+                            ButtonKind::Secondary,
+                            true,
+                        ) {
+                            *action = ModAction::Disable(package.id);
+                        }
+                    } else if action_button(
+                        ui,
+                        Id::unique(("mods_enable", package.id)),
+                        "启用",
+                        ButtonKind::Primary,
+                        true,
+                    ) {
+                        *action = ModAction::Enable(package.id);
+                    }
+                });
             });
-        });
-        ui.add_space(8.0);
-        ui.add(
-            Label::new(
-                RichText::new(format!(
-                    "来源：{} · 包含 {} 个 SMAPI 模组",
-                    package.source_archive,
-                    package.components.len()
-                ))
-                .font(theme::regular(12.0))
-                .color(theme::TEXT_MUTED),
-            )
-            .wrap_mode(TextWrapMode::Wrap),
-        );
-        if package.components.len() == 1 {
-            ui.add_space(2.0);
-            ui.add(
-                Label::new(
-                    RichText::new(format!("UniqueID：{}", package.components[0].unique_id))
-                        .font(theme::regular(12.0))
-                        .color(theme::TEXT_MUTED),
-                )
-                .wrap_mode(TextWrapMode::Wrap),
+        },
+    );
+}
+
+fn draw_package_cover(ui: &mut Ui, cover_rect: Rect, cover: CoverState<'_>) {
+    match cover {
+        CoverState::Ready(texture) => {
+            let uv = cover_uv(texture.resolution_vec2(), MOD_COVER_ASPECT);
+            let image = egui::Image::from_texture((texture.id(), texture.resolution_vec2()))
+                .fit_to_exact_size(cover_rect.size())
+                .uv(uv)
+                .corner_radius(CornerRadius::same(12));
+            let _ = ui.put(cover_rect, image);
+        }
+        CoverState::Loading | CoverState::Unavailable => {
+            let painter = ui.painter();
+            painter.rect_filled(
+                cover_rect,
+                CornerRadius::same(12),
+                Color32::from_rgb(241, 239, 252),
             );
-        } else {
-            let names = package
-                .components
-                .iter()
-                .map(|component| component.name.as_str())
-                .collect::<Vec<_>>()
-                .join("、");
-            ui.add_space(2.0);
-            ui.add(
-                Label::new(
-                    RichText::new(format!("包含：{names}"))
-                        .font(theme::regular(12.0))
-                        .color(theme::TEXT_MUTED),
-                )
-                .wrap_mode(TextWrapMode::Wrap),
+            painter.rect_stroke(
+                cover_rect,
+                CornerRadius::same(12),
+                Stroke::new(1.0, Color32::from_rgb(227, 223, 245)),
+                StrokeKind::Inside,
+            );
+            icons::paint_sparkle(
+                painter,
+                cover_rect.center() - vec2(0.0, 6.0),
+                15.0,
+                Color32::from_rgb(150, 142, 224),
+            );
+            painter.text(
+                pos2(cover_rect.center().x, cover_rect.center().y + 25.0),
+                egui::Align2::CENTER_CENTER,
+                if matches!(cover, CoverState::Loading) {
+                    "封面加载中"
+                } else {
+                    "暂无封面"
+                },
+                theme::regular(11.0),
+                theme::TEXT_MUTED,
             );
         }
-        ui.add_space(12.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if package.enabled {
-                if action_button(
-                    ui,
-                    Id::unique(("mods_disable", package.id)),
-                    "停用",
-                    ButtonKind::Secondary,
-                    true,
-                ) {
-                    *action = ModAction::Disable(package.id);
-                }
-                ui.label(
-                    RichText::new("停用只解除联接，配置保留")
-                        .font(theme::regular(12.0))
-                        .color(theme::TEXT_MUTED),
+    }
+}
+
+fn clamped_text(ui: &mut Ui, text: &str, font: egui::FontId, color: Color32, max_rows: usize) {
+    if text.is_empty() {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::text::TextFormat {
+            font_id: font,
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: ui.available_width(),
+        max_rows,
+        break_anywhere: false,
+        overflow_character: Some('…'),
+    };
+    let galley = ui.painter().layout_job(job);
+    let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    ui.painter().galley(rect.min, galley, color);
+}
+
+#[derive(Clone, Copy)]
+enum ModIconKind {
+    Folder,
+    Remove,
+}
+
+struct ModIconButton {
+    kind: ModIconKind,
+    id: Id,
+}
+
+impl ModIconButton {
+    fn folder(id: Id) -> Self {
+        Self {
+            kind: ModIconKind::Folder,
+            id,
+        }
+    }
+
+    fn remove(id: Id) -> Self {
+        Self {
+            kind: ModIconKind::Remove,
+            id,
+        }
+    }
+}
+
+impl egui::Widget for ModIconButton {
+    fn ui(self, ui: &mut Ui) -> egui::Response {
+        let (rect, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+        let response = ui.interact(rect, self.id, Sense::click());
+        let hover =
+            ui.ctx()
+                .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.10);
+        let background = if response.is_pointer_button_down_on() {
+            Color32::from_rgb(226, 221, 248)
+        } else {
+            theme::mix(
+                Color32::from_rgba_unmultiplied(255, 255, 255, 242),
+                Color32::from_rgb(240, 238, 255),
+                hover,
+            )
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(10), background);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(10),
+            Stroke::new(1.0, Color32::from_rgb(221, 216, 240)),
+            StrokeKind::Inside,
+        );
+        let center = rect.center();
+        let color = match self.kind {
+            ModIconKind::Folder => theme::ACCENT,
+            ModIconKind::Remove => Color32::from_rgb(208, 92, 102),
+        };
+        let stroke = Stroke::new(1.8, color);
+        match self.kind {
+            ModIconKind::Folder => {
+                let body = Rect::from_min_max(center + vec2(-8.0, -4.0), center + vec2(8.0, 6.5));
+                painter.rect_filled(
+                    body,
+                    CornerRadius::same(2),
+                    Color32::from_rgb(240, 238, 255),
                 );
-            } else {
-                if action_button(
-                    ui,
-                    Id::unique(("mods_enable", package.id)),
-                    "启用",
-                    ButtonKind::Primary,
-                    true,
-                ) {
-                    *action = ModAction::Enable(package.id);
-                }
-                if small_button(
-                    ui,
-                    Id::unique(("mods_remove", package.id)),
-                    "从库中移除",
-                    true,
-                ) {
-                    *action = ModAction::Remove(package.id);
-                }
+                let outline = vec![
+                    center + vec2(-8.0, -5.5),
+                    center + vec2(-3.5, -5.5),
+                    center + vec2(-1.5, -4.0),
+                    center + vec2(8.0, -4.0),
+                    center + vec2(8.0, 6.5),
+                    center + vec2(-8.0, 6.5),
+                ];
+                painter.add(egui::Shape::closed_line(outline, stroke));
             }
-        });
-    });
+            ModIconKind::Remove => {
+                painter.line_segment(
+                    [center + vec2(-7.0, -5.0), center + vec2(7.0, -5.0)],
+                    stroke,
+                );
+                painter.line_segment(
+                    [center + vec2(-2.5, -7.0), center + vec2(2.5, -7.0)],
+                    stroke,
+                );
+                let body = Rect::from_min_max(center + vec2(-5.0, -2.5), center + vec2(5.0, 7.0));
+                painter.rect_stroke(body, CornerRadius::same(2), stroke, StrokeKind::Middle);
+                painter.line_segment([center + vec2(-1.8, 0.0), center + vec2(-1.8, 4.5)], stroke);
+                painter.line_segment([center + vec2(1.8, 0.0), center + vec2(1.8, 4.5)], stroke);
+            }
+        }
+        let tooltip = match self.kind {
+            ModIconKind::Folder => "打开模组文件夹\n可手动修改 config.json 等文件",
+            ModIconKind::Remove => "从模组库移除\n只删除库中文件，保留 Downloads 压缩包",
+        };
+        response
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(tooltip)
+    }
 }
 
 fn candidates_section(
@@ -1814,7 +2335,7 @@ mod tests {
         game_dir: &Path,
     ) -> Vec<String> {
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120.0, 720.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120.0, 1200.0))),
             events: Vec::<Event>::new(),
             ..Default::default()
         };
@@ -1822,7 +2343,7 @@ mod tests {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(theme::CONTENT_BG))
                 .show(ui, |ui| {
-                    manager.show(ui, ui.max_rect(), game_dir);
+                    manager.show(ui, ui.max_rect(), game_dir, None);
                 });
         });
         let mut texts = Vec::new();
@@ -1863,6 +2384,11 @@ mod tests {
         assert_eq!(manifest.name, "Demo Mod");
         assert_eq!(manifest.unique_id, "Example.DemoMod");
         assert_eq!(manifest.version, "1.2.3");
+        assert_eq!(manifest.update_keys, ["Nexus:1234"]);
+        assert_eq!(
+            nexus_mod_id_from_update_keys(&manifest.update_keys),
+            Some(1234)
+        );
     }
 
     #[test]
@@ -1884,6 +2410,10 @@ mod tests {
         assert_eq!(package.components.len(), 1);
         assert_eq!(package.components[0].relative_dir, "DemoMod");
         assert_eq!(package.components[0].unique_id, "Example.DemoMod");
+        assert_eq!(
+            package_library_directory(&library, 1),
+            Some(manager.join("Mods").join("1").join("DemoMod"))
+        );
 
         let game = fake_game(&temp);
         library.enable_package(1, &game).expect("enable package");
@@ -1999,6 +2529,10 @@ mod tests {
             .collect();
         relative_dirs.sort_unstable();
         assert_eq!(relative_dirs, ["Root", "Sibling"]);
+        assert_eq!(
+            package_library_directory(&library, 1),
+            Some(manager.join("Mods").join("1"))
+        );
     }
 
     #[test]
@@ -2025,6 +2559,15 @@ mod tests {
     }
 
     #[test]
+    fn mods_grid_uses_three_two_or_one_columns() {
+        assert_eq!(mods_grid_columns(900.0), 3);
+        assert_eq!(mods_grid_columns(719.0), 2);
+        assert_eq!(mods_grid_columns(459.0), 1);
+        assert_eq!(mods_grid_card_width(900.0, 3), 289.0);
+        assert!(mods_grid_card_height(289.0) > mods_grid_card_height(247.0));
+    }
+
+    #[test]
     fn manage_page_lists_library_entries_and_remaining_downloads() {
         let (temp, manager_root, archive, mut library) = demo_library("manage-ui");
         library.import_archive(&archive).expect("import first mod");
@@ -2042,7 +2585,7 @@ mod tests {
             "Demo Mod",
             "未启用",
             "启用",
-            "从库中移除",
+            "暂无封面",
             "待导入的下载",
             "Second Mod-2.zip",
             "导入全部",
@@ -2055,6 +2598,11 @@ mod tests {
             );
         }
         assert!(ctx.read_response(Id::unique(("mods_enable", 1))).is_some());
+        assert!(
+            ctx.read_response(Id::unique(("mods_open_folder", 1)))
+                .is_some()
+        );
+        assert!(ctx.read_response(Id::unique(("mods_remove", 1))).is_some());
         assert!(
             ctx.read_response(Id::unique(("mods_import", "Second Mod-2.zip")))
                 .is_some()

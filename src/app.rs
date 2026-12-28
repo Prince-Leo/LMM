@@ -26,6 +26,8 @@ const REDETECT_BUTTON_ID: &str = "settings_redetect_button";
 const SMAPI_INSTALL_BUTTON_ID: &str = "settings_smapi_install_button";
 const MANAGE_GO_SETTINGS_BUTTON_ID: &str = "manage_go_settings_button";
 const SETTINGS_OPEN_GAME_FOLDER_BUTTON_ID: &str = "settings_open_game_folder_button";
+const HOME_STEAM_BUTTON_ID: &str = "home_launch_steam_button";
+const HOME_SMAPI_BUTTON_ID: &str = "home_launch_smapi_button";
 
 const SIDEBAR_GUTTER: f32 = 24.0;
 const BRAND_LOGO_SIZE: f32 = 44.0;
@@ -236,6 +238,13 @@ enum SmapiAction {
     Uninstall,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HomeLaunchAction {
+    None,
+    Steam,
+    Smapi,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SmapiFeedback {
     text: String,
@@ -298,6 +307,7 @@ pub struct LmmApp {
     smapi: Option<stardew::SmapiInstallation>,
     installer: Option<InstallerTask>,
     smapi_feedback: Option<SmapiFeedback>,
+    home_feedback: Option<SmapiFeedback>,
     smapi_watch_from: Option<bool>,
     next_smapi_scan: Option<Instant>,
     browse: BrowseState,
@@ -359,6 +369,7 @@ impl LmmApp {
             smapi: None,
             installer: None,
             smapi_feedback: None,
+            home_feedback: None,
             smapi_watch_from: None,
             next_smapi_scan: None,
             browse: BrowseState::default(),
@@ -402,6 +413,7 @@ impl LmmApp {
 
     fn clear_smapi_activity(&mut self) {
         self.smapi_feedback = None;
+        self.home_feedback = None;
         self.smapi_watch_from = None;
         self.next_smapi_scan = None;
     }
@@ -420,6 +432,7 @@ impl LmmApp {
             progress: None,
         });
         self.smapi_feedback = None;
+        self.home_feedback = None;
         self.smapi_watch_from = None;
         self.next_smapi_scan = None;
     }
@@ -493,6 +506,7 @@ impl LmmApp {
                 self.smapi_watch_from = None;
                 self.next_smapi_scan = None;
                 self.smapi_feedback = None;
+                self.home_feedback = None;
             }
         }
         ctx.request_repaint_after(Duration::from_millis(800));
@@ -1022,7 +1036,7 @@ impl LmmApp {
         go_settings
     }
 
-    fn home(&self, ui: &mut Ui, rect: Rect) {
+    fn home(&mut self, ui: &mut Ui, rect: Rect) {
         let painter = ui.painter().clone();
         let center = rect.center();
 
@@ -1072,7 +1086,7 @@ impl LmmApp {
             StrokeKind::Inside,
         );
 
-        let emblem_center = center + vec2(0.0, -50.0);
+        let emblem_center = center + vec2(0.0, -95.0);
         painter.circle_filled(emblem_center, 102.0, Color32::from_rgb(245, 244, 255));
         painter.circle_stroke(
             emblem_center,
@@ -1116,14 +1130,132 @@ impl LmmApp {
         );
         painter.circle_filled(emblem.center() + vec2(19.0, -19.0), 3.4, theme::MINT);
 
-        paint_welcome_title(&painter, center + vec2(0.0, 28.0));
+        paint_welcome_title(&painter, center + vec2(0.0, -17.0));
         painter.text(
-            center + vec2(0.0, 91.0),
+            center + vec2(0.0, 46.0),
             Align2::CENTER_CENTER,
             "祝您游玩愉快！",
             theme::regular(22.0),
             theme::TEXT_SECONDARY,
         );
+
+        let steam_label = "从 Steam 启动";
+        let smapi_label = "直接启动 SMAPI";
+        let steam_size = action_button_size(ui, steam_label, ButtonKind::Primary);
+        let smapi_size = action_button_size(ui, smapi_label, ButtonKind::Secondary);
+        let button_gap = 12.0;
+        let row_left = center.x - (steam_size.x + button_gap + smapi_size.x) / 2.0;
+        let row_top = center.y + 128.0 - steam_size.y.max(smapi_size.y) / 2.0;
+        let steam_rect = Rect::from_min_size(pos2(row_left, row_top), steam_size);
+        let smapi_rect =
+            Rect::from_min_size(pos2(steam_rect.right() + button_gap, row_top), smapi_size);
+        let smapi_ready = self.smapi_launch_ready();
+        let mut action = HomeLaunchAction::None;
+        let steam_clicked = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(steam_rect), |ui| {
+                action_button(
+                    ui,
+                    Id::unique(HOME_STEAM_BUTTON_ID),
+                    steam_label,
+                    ButtonKind::Primary,
+                    true,
+                )
+            })
+            .inner;
+        let smapi_clicked = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(smapi_rect), |ui| {
+                action_button(
+                    ui,
+                    Id::unique(HOME_SMAPI_BUTTON_ID),
+                    smapi_label,
+                    ButtonKind::Secondary,
+                    smapi_ready,
+                )
+            })
+            .inner;
+        if steam_clicked {
+            action = HomeLaunchAction::Steam;
+        } else if smapi_clicked {
+            action = HomeLaunchAction::Smapi;
+        }
+        if action != HomeLaunchAction::None {
+            self.handle_home_launch(action);
+        }
+
+        let (status_text, status_color) = self.home_status();
+        let status_rect = Rect::from_min_size(
+            pos2(card.left() + 32.0, center.y + 166.0),
+            vec2(card.width() - 64.0, 54.0),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(status_rect)
+                .layout(Layout::top_down(Align::Center)),
+            |ui| {
+                ui.add(
+                    Label::new(
+                        RichText::new(status_text)
+                            .font(theme::regular(13.0))
+                            .color(status_color),
+                    )
+                    .wrap_mode(TextWrapMode::Wrap),
+                );
+            },
+        );
+    }
+
+    fn smapi_launch_ready(&self) -> bool {
+        self.launch_game_dir()
+            .and_then(stardew::smapi_launcher_path)
+            .is_some()
+    }
+
+    fn launch_game_dir(&self) -> Option<&Path> {
+        self.applied_path
+            .as_deref()
+            .map(Path::new)
+            .filter(|game_dir| stardew::looks_like_game_dir(game_dir))
+    }
+
+    fn home_status(&self) -> (String, Color32) {
+        if let Some(feedback) = &self.home_feedback {
+            return (feedback.text.clone(), feedback.color);
+        }
+        match self.launch_game_dir() {
+            None => (
+                "请先在“设置”页配置星露谷游戏目录，才能直接启动 SMAPI。".to_owned(),
+                theme::WARNING,
+            ),
+            Some(game_dir) if stardew::smapi_launcher_path(game_dir).is_none() => (
+                "当前游戏目录中未找到 StardewModdingAPI.exe，请先在“设置”页安装 SMAPI。".to_owned(),
+                theme::WARNING,
+            ),
+            Some(_) => (
+                "直接启动会在游戏目录中运行 StardewModdingAPI.exe。".to_owned(),
+                theme::TEXT_MUTED,
+            ),
+        }
+    }
+
+    fn handle_home_launch(&mut self, action: HomeLaunchAction) {
+        let result = match action {
+            HomeLaunchAction::None => return,
+            HomeLaunchAction::Steam => stardew::launch_stardew_via_steam(),
+            HomeLaunchAction::Smapi => match self.launch_game_dir() {
+                Some(game_dir) => stardew::launch_smapi(game_dir),
+                None => Err("未找到有效的星露谷游戏目录，请先在“设置”页配置游戏路径。".to_owned()),
+            },
+        };
+        self.home_feedback = Some(match result {
+            Ok(text) => SmapiFeedback {
+                text,
+                color: theme::SUCCESS,
+            },
+            Err(text) => SmapiFeedback {
+                text,
+                color: theme::DANGER,
+            },
+        });
     }
 
     fn settings(&mut self, ui: &mut Ui, rect: Rect) {
@@ -1596,7 +1728,7 @@ fn home_card_rect(content: Rect) -> Rect {
     let width = (content.width() - 96.0)
         .clamp(420.0, 620.0)
         .min(content.width() - 32.0);
-    let height = 360.0_f32.min(content.height() - 48.0);
+    let height = 480.0_f32.min(content.height() - 48.0);
     Rect::from_center_size(content.center(), vec2(width, height))
 }
 
@@ -1720,13 +1852,7 @@ fn source_badge(ui: &mut Ui, source: PathSource) {
     pill_badge(ui, label, foreground, background, dot);
 }
 
-pub(crate) fn action_button(
-    ui: &mut Ui,
-    id: Id,
-    label: &str,
-    kind: ButtonKind,
-    enabled: bool,
-) -> bool {
+fn action_button_size(ui: &Ui, label: &str, kind: ButtonKind) -> Vec2 {
     let label_font = match kind {
         ButtonKind::Primary => theme::bold(14.0),
         ButtonKind::Secondary => theme::regular(14.0),
@@ -1740,7 +1866,17 @@ pub(crate) fn action_button(
         ButtonKind::Primary => 112.0,
         ButtonKind::Secondary => 104.0,
     };
-    let desired = vec2((label_width + 40.0).max(base_width), 42.0);
+    vec2((label_width + 40.0).max(base_width), 42.0)
+}
+
+pub(crate) fn action_button(
+    ui: &mut Ui,
+    id: Id,
+    label: &str,
+    kind: ButtonKind,
+    enabled: bool,
+) -> bool {
+    let desired = action_button_size(ui, label, kind);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let sense = if enabled {
         Sense::click()
@@ -2083,6 +2219,85 @@ mod tests {
         assert!(card.right() < content.right());
         assert!(card.top() > content.top());
         assert!(card.bottom() < content.bottom());
+    }
+
+    #[test]
+    fn home_offers_steam_and_direct_smapi_launch_controls() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut app = LmmApp::default();
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 0.0);
+        assert!(texts.iter().any(|text| text == "从 Steam 启动"));
+        assert!(texts.iter().any(|text| text == "直接启动 SMAPI"));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("请先在“设置”页配置星露谷游戏目录"))
+        );
+
+        let content = Rect::from_min_size(
+            pos2(theme::SIDEBAR_WIDTH, 0.0),
+            vec2(1120.0 - theme::SIDEBAR_WIDTH, 1000.0),
+        );
+        let card = home_card_rect(content);
+        let steam = ctx
+            .read_response(Id::unique(HOME_STEAM_BUTTON_ID))
+            .expect("home Steam launch button");
+        let smapi = ctx
+            .read_response(Id::unique(HOME_SMAPI_BUTTON_ID))
+            .expect("home SMAPI launch button");
+        assert!(card.contains_rect(steam.rect));
+        assert!(card.contains_rect(smapi.rect));
+        assert!(steam.rect.right() < smapi.rect.left());
+        assert!((steam.rect.center().y - smapi.rect.center().y).abs() < 0.5);
+
+        assert!(!app.smapi_launch_ready());
+        let disabled_smapi = smapi.rect.center();
+        click_at(&ctx, &mut app, disabled_smapi, 1.0);
+        assert!(
+            app.home_feedback.is_none(),
+            "disabled direct-launch button must not attempt to start SMAPI"
+        );
+
+        let temp = TempDir::new("home-launch");
+        let game = make_game_dir(&temp.0.join("steamapps"));
+        app.path_input = game.clone();
+        app.applied_path = Some(game.clone());
+        app.path_source = PathSource::Manual;
+        app.refresh_smapi();
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 1.5);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("当前游戏目录中未找到 StardewModdingAPI.exe"))
+        );
+        assert!(!app.smapi_launch_ready());
+
+        install_fake_smapi(&game);
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 2.0);
+        assert!(app.smapi_launch_ready());
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "直接启动会在游戏目录中运行 StardewModdingAPI.exe。")
+        );
+
+        // 空的可执行文件不能被系统启动，用它确认按钮已进入启动流程并显示失败反馈。
+        let smapi_rect = ctx
+            .read_response(Id::unique(HOME_SMAPI_BUTTON_ID))
+            .expect("enabled SMAPI launch button")
+            .rect;
+        click_at(&ctx, &mut app, smapi_rect.center(), 2.5);
+        let feedback = app.home_feedback.as_ref().expect("launch failure feedback");
+        assert_eq!(feedback.color, theme::DANGER);
+        assert!(
+            feedback
+                .text
+                .starts_with("无法启动 StardewModdingAPI.exe：")
+        );
+        let feedback_text = feedback.text.clone();
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 3.0);
+        assert!(texts.iter().any(|text| text == &feedback_text));
     }
 
     #[test]

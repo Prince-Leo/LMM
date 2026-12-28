@@ -1,6 +1,7 @@
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 use crate::config;
@@ -86,6 +87,55 @@ pub fn inspect_smapi(game_dir: &Path) -> SmapiInstallation {
         smapi_version,
         game_version,
     }
+}
+
+/// 返回游戏目录中可直接启动的 SMAPI 可执行文件。
+pub fn smapi_launcher_path(game_dir: &Path) -> Option<PathBuf> {
+    let launcher = game_dir.join("StardewModdingAPI.exe");
+    launcher.is_file().then_some(launcher)
+}
+
+/// 通过 Steam 的 `-applaunch` 参数请求启动星露谷。
+///
+/// Steam 尚未运行时，该命令会让 Steam 先启动，再启动指定游戏。
+pub fn launch_stardew_via_steam() -> Result<String, String> {
+    launch_stardew_via_steam_from(&steam_roots())
+}
+
+fn launch_stardew_via_steam_from(steam_roots: &[PathBuf]) -> Result<String, String> {
+    let steam_exe = find_steam_executable(steam_roots)
+        .ok_or_else(|| "未找到 Steam，请确认已安装 Steam。".to_owned())?;
+    steam_launch_command(&steam_exe)
+        .spawn()
+        .map_err(|error| format!("无法打开 Steam：{error}"))?;
+    Ok("已请求 Steam 启动星露谷；如果 Steam 尚未运行，会先打开 Steam。".to_owned())
+}
+
+fn find_steam_executable(steam_roots: &[PathBuf]) -> Option<PathBuf> {
+    steam_roots
+        .iter()
+        .map(|root| root.join("steam.exe"))
+        .find(|path| path.is_file())
+}
+
+fn steam_launch_command(steam_exe: &Path) -> Command {
+    let mut command = Command::new(steam_exe);
+    command.args(["-applaunch", STEAM_APP_ID]);
+    command
+}
+
+/// 直接运行游戏目录中的 `StardewModdingAPI.exe`，不经过 Steam。
+pub fn launch_smapi(game_dir: &Path) -> Result<String, String> {
+    if !looks_like_game_dir(game_dir) {
+        return Err("未找到有效的星露谷游戏目录，请先在“设置”页配置游戏路径。".to_owned());
+    }
+    let launcher = smapi_launcher_path(game_dir)
+        .ok_or_else(|| "未找到 StardewModdingAPI.exe，请先在“设置”页安装 SMAPI。".to_owned())?;
+    Command::new(&launcher)
+        .current_dir(game_dir)
+        .spawn()
+        .map_err(|error| format!("无法启动 StardewModdingAPI.exe：{error}"))?;
+    Ok("已启动 StardewModdingAPI.exe。".to_owned())
 }
 
 fn detect_game_version(game_dir: &Path) -> Option<String> {
@@ -626,6 +676,59 @@ mod tests {
         fs::write(steam_root.join("steamapps").join("libraryfolders.vdf"), vdf).expect("write vdf");
 
         assert_eq!(find_in_steam_root(&steam_root), Some(game));
+    }
+
+    #[test]
+    fn steam_launch_uses_the_installed_client_and_app_id() {
+        let temp = TempDir::new("steam-launch");
+        let first_root = temp.0.join("empty-steam");
+        let second_root = temp.0.join("steam");
+        fs::create_dir_all(&first_root).expect("create first root");
+        write_file(&second_root.join("steam.exe"));
+
+        let steam_exe = second_root.join("steam.exe");
+        assert_eq!(
+            find_steam_executable(&[first_root.clone(), second_root]),
+            Some(steam_exe.clone())
+        );
+        assert_eq!(
+            find_steam_executable(std::slice::from_ref(&first_root)),
+            None
+        );
+
+        let command = steam_launch_command(&steam_exe);
+        assert_eq!(command.get_program(), steam_exe.as_os_str());
+        assert_eq!(
+            command
+                .get_args()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["-applaunch", "413150"]
+        );
+
+        let error = launch_stardew_via_steam_from(&[first_root])
+            .expect_err("missing Steam executable should be reported");
+        assert!(error.contains("未找到 Steam"));
+    }
+
+    #[test]
+    fn smapi_launch_requires_a_valid_game_and_launcher() {
+        let temp = TempDir::new("smapi-launch");
+        let game = make_game_dir(&temp.0.join("steamapps"));
+
+        assert_eq!(smapi_launcher_path(&game), None);
+        let error = launch_smapi(&game).expect_err("missing SMAPI launcher should be reported");
+        assert!(error.contains("StardewModdingAPI.exe"));
+
+        let error = launch_smapi(&temp.0.join("missing"))
+            .expect_err("invalid game directory should be reported");
+        assert!(error.contains("游戏目录"));
+
+        write_file(&game.join("StardewModdingAPI.exe"));
+        assert_eq!(
+            smapi_launcher_path(&game),
+            Some(game.join("StardewModdingAPI.exe"))
+        );
     }
 
     #[test]

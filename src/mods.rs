@@ -1,4 +1,5 @@
 use std::{
+    cmp::Ordering,
     collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher},
     fs::{self, File},
     hash::{Hash, Hasher},
@@ -6,19 +7,23 @@ use std::{
     path::{Component, Path, PathBuf},
     process::Command,
     sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use eframe::egui::{
     self, Align, Color32, ColorImage, CornerRadius, CursorIcon, Frame, Id, Label, Layout, Margin,
-    Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextWrapMode, TextureHandle,
-    TextureOptions, Ui, UiBuilder, pos2, vec2,
+    OpenUrl, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextWrapMode,
+    TextureHandle, TextureOptions, Ui, UiBuilder, pos2, vec2,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     app::{ButtonKind, action_button, action_button_size, pill_badge, settings_card_frame},
-    browse::{CoverState, cover_uv, fetch_nexus_mod_cover, small_button},
+    browse::{
+        CoverState, NexusModVersion, cover_uv, fetch_nexus_mod_cover, fetch_nexus_mod_versions,
+        small_button,
+    },
     config, icons,
     localize::LocalizationTarget,
     theme,
@@ -46,6 +51,8 @@ const MODS_EMPTY_SEARCH_CLEAR_BUTTON_ID: &str = "mods_search_empty_clear_button"
 const MODS_IMPORT_LOCAL_BUTTON_ID: &str = "mods_import_local_button";
 const MODS_ENABLE_ALL_BUTTON_ID: &str = "mods_enable_all_button";
 const MODS_DISABLE_ALL_BUTTON_ID: &str = "mods_disable_all_button";
+const MODS_CHECK_UPDATES_BUTTON_ID: &str = "mods_check_updates_button";
+const UPDATE_CHECK_BATCH_SIZE: usize = 50;
 pub(crate) const MODS_SEARCH_INPUT_ID: &str = "mods_search_input";
 
 fn store_version() -> u32 {
@@ -2207,6 +2214,40 @@ impl ModCoverCache {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModUpdateCandidate {
+    package_id: u64,
+    package_name: String,
+    installed_version: String,
+    nexus_mod_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModUpdateEntry {
+    package_id: u64,
+    package_name: String,
+    installed_version: String,
+    nexus_version: Option<String>,
+    nexus_mod_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct ModUpdateReport {
+    checked: usize,
+    updates: Vec<ModUpdateEntry>,
+    up_to_date: usize,
+    local_newer: usize,
+    unknown: Vec<ModUpdateEntry>,
+    failed: usize,
+    without_nexus: usize,
+    errors: Vec<String>,
+}
+
+struct ModUpdateJob {
+    receiver: Receiver<ModUpdateReport>,
+    candidate_count: usize,
+}
+
 #[derive(Default)]
 pub struct ModManager {
     root: Option<PathBuf>,
@@ -2219,6 +2260,8 @@ pub struct ModManager {
     pending_notice: Option<(String, Color32)>,
     covers: ModCoverCache,
     mod_query: String,
+    update_job: Option<ModUpdateJob>,
+    update_report: Option<ModUpdateReport>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2231,6 +2274,7 @@ enum ModAction {
     Disable(u64),
     EnableAll,
     DisableAll,
+    CheckUpdates,
     Remove(u64),
     OpenFolder(u64),
     OpenLibrary,
@@ -2326,6 +2370,7 @@ impl ModManager {
 
     /// 备份导入可能绕过当前实例直接更新 mods.json，完成后重新读取模组库。
     pub(crate) fn reload_library(&mut self) {
+        self.clear_update_check();
         self.loaded = false;
         self.library = None;
         self.load_error = None;
@@ -2333,6 +2378,94 @@ impl ModManager {
         self.candidates.clear();
         self.notice = None;
         self.ensure_loaded();
+    }
+
+    /// 丢弃正在显示的更新结果；库内容变化后旧结果不再可信。
+    fn clear_update_check(&mut self) {
+        self.update_job = None;
+        self.update_report = None;
+    }
+
+    fn poll_update_check(&mut self, ctx: &egui::Context) {
+        let received = self.update_job.as_ref().map(|job| job.receiver.try_recv());
+        match received {
+            None => {}
+            Some(Ok(report)) => {
+                self.update_report = Some(report);
+                self.update_job = None;
+                ctx.request_repaint();
+            }
+            Some(Err(TryRecvError::Empty)) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.update_job = None;
+                self.notice = Some(("更新检查意外中断，请重试。".to_owned(), theme::DANGER));
+            }
+        }
+    }
+
+    fn start_update_check(&mut self, key: Option<&str>) {
+        if self.update_job.is_some() {
+            return;
+        }
+        self.ensure_loaded();
+        if let Some(error) = &self.load_error {
+            let error = error.clone();
+            self.notice = Some((format!("无法读取模组库：{error}"), theme::DANGER));
+            return;
+        }
+        let Some((candidates, without_nexus)) = self
+            .library
+            .as_ref()
+            .map(|library| mod_update_candidates(&library.store.packages))
+        else {
+            self.notice = Some(("模组库尚未加载，无法检查更新。".to_owned(), theme::DANGER));
+            return;
+        };
+        if candidates.is_empty() {
+            self.notice = Some((
+                "模组库中没有带 Nexus 编号的模组，无法检查更新。请先导入包含 Nexus UpdateKeys 的模组。"
+                    .to_owned(),
+                theme::WARNING,
+            ));
+            return;
+        }
+        let Some(key) = key.map(str::trim).filter(|key| !key.is_empty()) else {
+            self.notice = Some((
+                "尚未配置 Nexus Mods API Key。请先在设置页配置并验证 API Key，再检查更新。"
+                    .to_owned(),
+                theme::WARNING,
+            ));
+            return;
+        };
+
+        let candidate_count = candidates.len();
+        let key = key.to_owned();
+        let (sender, receiver) = mpsc::channel();
+        let spawned = thread::Builder::new()
+            .name("lmm-update-check".to_owned())
+            .spawn(move || {
+                let report = build_mod_update_report(
+                    &candidates,
+                    without_nexus,
+                    UPDATE_CHECK_BATCH_SIZE,
+                    |ids| fetch_nexus_mod_versions(ids, &key),
+                );
+                let _ = sender.send(report);
+            });
+        match spawned {
+            Ok(_) => {
+                self.update_report = None;
+                self.update_job = Some(ModUpdateJob {
+                    receiver,
+                    candidate_count,
+                });
+            }
+            Err(error) => {
+                self.notice = Some((format!("无法启动更新检查：{error}"), theme::DANGER));
+            }
+        }
     }
 
     fn refresh_candidates(&mut self) {
@@ -2353,8 +2486,10 @@ impl ModManager {
 
     pub fn show(&mut self, ui: &mut Ui, rect: Rect, game_dir: &Path, key: Option<&str>) {
         self.ensure_loaded();
+        self.poll_update_check(ui.ctx());
         self.covers.set_key(key);
         self.covers.poll(ui.ctx());
+        let checking_updates = self.update_job.as_ref().map(|job| job.candidate_count);
         if let Some(library) = self.library.as_ref() {
             let cover_ids: Vec<u64> = library
                 .store
@@ -2417,12 +2552,18 @@ impl ModManager {
                         };
                         library_overview(ui, library, &game_mods, compact, &mut action);
                         ui.add_space(16.0);
+                        update_check_section(
+                            ui,
+                            checking_updates,
+                            self.update_report.as_ref(),
+                            compact,
+                        );
                         library_section(
                             ui,
                             library,
                             &self.covers,
-                            key.is_some(),
                             compact,
+                            checking_updates,
                             &mut self.mod_query,
                             &mut action,
                         );
@@ -2432,7 +2573,7 @@ impl ModManager {
         );
 
         if action != ModAction::None {
-            self.handle_action(action, game_dir);
+            self.handle_action(action, game_dir, key);
             ui.ctx().request_repaint();
         }
     }
@@ -2524,7 +2665,7 @@ impl ModManager {
         !self.candidates.is_empty()
     }
 
-    fn handle_action(&mut self, action: ModAction, game_dir: &Path) {
+    fn handle_action(&mut self, action: ModAction, game_dir: &Path, key: Option<&str>) {
         match action {
             ModAction::None => {}
             ModAction::Import(path) => self.import_paths(&[path], false),
@@ -2598,7 +2739,9 @@ impl ModManager {
                     self.notice = Some(bulk_toggle_notice(&result, false));
                 }
             }
+            ModAction::CheckUpdates => self.start_update_check(key),
             ModAction::Remove(id) => {
+                let mut removed = false;
                 if let Some(library) = self.library.as_mut() {
                     match library.remove_package(id) {
                         Ok(()) => {
@@ -2606,9 +2749,13 @@ impl ModManager {
                                 "已从模组库移除，下载文件夹中的原始压缩包仍然保留。".to_owned(),
                                 theme::SUCCESS,
                             ));
+                            removed = true;
                         }
                         Err(error) => self.notice = Some((error, theme::DANGER)),
                     }
+                }
+                if removed {
+                    self.clear_update_check();
                 }
             }
             ModAction::OpenFolder(id) => {
@@ -2712,6 +2859,9 @@ impl ModManager {
                 self.notice = Some((format!("导入失败：{error}"), theme::DANGER));
             }
         }
+        if result.is_ok() {
+            self.clear_update_check();
+        }
         self.refresh_candidates();
         result
     }
@@ -2737,7 +2887,7 @@ impl ModManager {
                 }
             }
         }
-        if failures.is_empty() {
+        let result = if failures.is_empty() {
             if imported == 0 {
                 ("没有可导入的模组压缩包。".to_owned(), theme::WARNING)
             } else if all {
@@ -2762,7 +2912,11 @@ impl ModManager {
                 format!("导入失败：{}", failures.join("；"))
             };
             (summary, theme::DANGER)
+        };
+        if imported > 0 {
+            self.clear_update_check();
         }
+        result
     }
 }
 
@@ -2841,6 +2995,238 @@ fn bulk_toggle_notice(result: &BulkToggleResult, enabling: bool) -> (String, Col
     } else {
         (format!("未能停用任何模组：{details}"), theme::DANGER)
     }
+}
+
+fn mod_update_candidates(packages: &[ModPackage]) -> (Vec<ModUpdateCandidate>, usize) {
+    let mut candidates = Vec::new();
+    let mut without_nexus = 0usize;
+    for package in packages {
+        match package
+            .components
+            .iter()
+            .find_map(|component| component.nexus_mod_id.map(|id| (component, id)))
+        {
+            Some((component, nexus_mod_id)) => candidates.push(ModUpdateCandidate {
+                package_id: package.id,
+                package_name: package.name.clone(),
+                installed_version: if component.version.trim().is_empty() {
+                    package.version.clone()
+                } else {
+                    component.version.clone()
+                },
+                nexus_mod_id,
+            }),
+            None => without_nexus += 1,
+        }
+    }
+    (candidates, without_nexus)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ComparableVersion {
+    numbers: Vec<u64>,
+    prerelease: Vec<VersionIdentifier>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VersionIdentifier {
+    Numeric(u64),
+    Text(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VersionComparison {
+    NexusNewer,
+    Same,
+    LocalNewer,
+    Unknown,
+}
+
+fn parse_comparable_version(raw: &str) -> Option<ComparableVersion> {
+    let raw = raw.trim();
+    let raw = raw
+        .strip_prefix('v')
+        .or_else(|| raw.strip_prefix('V'))
+        .unwrap_or(raw);
+    let main = match raw.split_once('+') {
+        Some((main, build)) => {
+            if build.is_empty()
+                || !build
+                    .split('.')
+                    .all(|part| !part.is_empty() && is_semver_identifier(part))
+            {
+                return None;
+            }
+            main
+        }
+        None => raw,
+    };
+    let (core, prerelease) = match main.split_once('-') {
+        Some((core, prerelease)) => {
+            if prerelease.is_empty() {
+                return None;
+            }
+            (core, Some(prerelease))
+        }
+        None => (main, None),
+    };
+    if core.is_empty() {
+        return None;
+    }
+    let mut numbers = Vec::new();
+    for part in core.split('.') {
+        if part.is_empty() || !part.chars().all(|character| character.is_ascii_digit()) {
+            return None;
+        }
+        numbers.push(part.parse::<u64>().ok()?);
+    }
+    while numbers.len() > 1 && numbers.last() == Some(&0) {
+        numbers.pop();
+    }
+
+    let mut identifiers = Vec::new();
+    if let Some(prerelease) = prerelease {
+        for part in prerelease.split('.') {
+            if part.is_empty() || !is_semver_identifier(part) {
+                return None;
+            }
+            if part.chars().all(|character| character.is_ascii_digit()) {
+                identifiers.push(VersionIdentifier::Numeric(part.parse::<u64>().ok()?));
+            } else {
+                identifiers.push(VersionIdentifier::Text(part.to_owned()));
+            }
+        }
+    }
+    Some(ComparableVersion {
+        numbers,
+        prerelease: identifiers,
+    })
+}
+
+fn is_semver_identifier(part: &str) -> bool {
+    part.chars()
+        .all(|character| character.is_ascii_alphanumeric() || character == '-')
+}
+
+fn compare_comparable_versions(
+    installed: &ComparableVersion,
+    nexus: &ComparableVersion,
+) -> Ordering {
+    match installed.numbers.cmp(&nexus.numbers) {
+        Ordering::Equal => compare_prerelease(&installed.prerelease, &nexus.prerelease),
+        ordering => ordering,
+    }
+}
+
+fn compare_prerelease(installed: &[VersionIdentifier], nexus: &[VersionIdentifier]) -> Ordering {
+    match (installed.is_empty(), nexus.is_empty()) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        (false, false) => {}
+    }
+    for (left, right) in installed.iter().zip(nexus) {
+        let ordering = match (left, right) {
+            (VersionIdentifier::Numeric(left), VersionIdentifier::Numeric(right)) => {
+                left.cmp(right)
+            }
+            (VersionIdentifier::Text(left), VersionIdentifier::Text(right)) => {
+                left.as_bytes().cmp(right.as_bytes())
+            }
+            (VersionIdentifier::Numeric(_), VersionIdentifier::Text(_)) => Ordering::Less,
+            (VersionIdentifier::Text(_), VersionIdentifier::Numeric(_)) => Ordering::Greater,
+        };
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    installed.len().cmp(&nexus.len())
+}
+
+/// 比较已安装版本与 Nexus 页面版本。无法解析时返回 `Unknown`，不把它当作有更新。
+fn compare_installed_with_nexus(installed: &str, nexus: &str) -> VersionComparison {
+    let (Some(installed), Some(nexus)) = (
+        parse_comparable_version(installed),
+        parse_comparable_version(nexus),
+    ) else {
+        return VersionComparison::Unknown;
+    };
+    match compare_comparable_versions(&installed, &nexus) {
+        Ordering::Less => VersionComparison::NexusNewer,
+        Ordering::Equal => VersionComparison::Same,
+        Ordering::Greater => VersionComparison::LocalNewer,
+    }
+}
+
+fn build_mod_update_report(
+    candidates: &[ModUpdateCandidate],
+    without_nexus: usize,
+    batch_size: usize,
+    mut fetch: impl FnMut(&[u64]) -> Result<Vec<NexusModVersion>, String>,
+) -> ModUpdateReport {
+    let mut report = ModUpdateReport {
+        checked: candidates.len(),
+        without_nexus,
+        ..ModUpdateReport::default()
+    };
+    let mut mod_ids = Vec::new();
+    let mut known_ids = HashSet::new();
+    for candidate in candidates {
+        if known_ids.insert(candidate.nexus_mod_id) {
+            mod_ids.push(candidate.nexus_mod_id);
+        }
+    }
+
+    let mut versions = HashMap::new();
+    let mut failed_ids = HashSet::new();
+    for chunk in mod_ids.chunks(batch_size.max(1)) {
+        match fetch(chunk) {
+            Ok(nodes) => {
+                for node in nodes {
+                    if known_ids.contains(&node.mod_id) {
+                        versions
+                            .entry(node.mod_id)
+                            .or_insert_with(|| node.version.trim().to_owned());
+                    }
+                }
+            }
+            Err(error) => {
+                failed_ids.extend(chunk.iter().copied());
+                if !report.errors.contains(&error) {
+                    report.errors.push(error);
+                }
+            }
+        }
+    }
+
+    for candidate in candidates {
+        if failed_ids.contains(&candidate.nexus_mod_id) {
+            report.failed += 1;
+            continue;
+        }
+        let nexus_version = versions
+            .get(&candidate.nexus_mod_id)
+            .cloned()
+            .filter(|version| !version.is_empty());
+        let entry = ModUpdateEntry {
+            package_id: candidate.package_id,
+            package_name: candidate.package_name.clone(),
+            installed_version: candidate.installed_version.clone(),
+            nexus_version,
+            nexus_mod_id: candidate.nexus_mod_id,
+        };
+        let Some(nexus_version) = entry.nexus_version.clone() else {
+            report.unknown.push(entry);
+            continue;
+        };
+        match compare_installed_with_nexus(&candidate.installed_version, &nexus_version) {
+            VersionComparison::NexusNewer => report.updates.push(entry),
+            VersionComparison::Same => report.up_to_date += 1,
+            VersionComparison::LocalNewer => report.local_newer += 1,
+            VersionComparison::Unknown => report.unknown.push(entry),
+        }
+    }
+    report
 }
 
 fn status_line(ui: &mut Ui, text: &str, color: Color32) {
@@ -2931,6 +3317,227 @@ fn library_overview(
             .wrap_mode(TextWrapMode::Wrap),
         );
     });
+}
+
+fn update_check_section(
+    ui: &mut Ui,
+    checking_updates: Option<usize>,
+    report: Option<&ModUpdateReport>,
+    compact: bool,
+) {
+    let (badge, foreground, background, dot) = if checking_updates.is_some() {
+        (
+            "检查中",
+            theme::ACCENT,
+            Color32::from_rgb(240, 238, 255),
+            theme::ACCENT,
+        )
+    } else if let Some(report) = report {
+        update_report_badge(report)
+    } else {
+        return;
+    };
+
+    settings_card_frame(compact).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("更新检查")
+                        .font(theme::bold(18.0))
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new("通过 Nexus Mods 比较已安装版本；只检查，不自动下载或安装。")
+                        .font(theme::regular(12.5))
+                        .color(theme::TEXT_SECONDARY),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                pill_badge(ui, badge, foreground, background, dot);
+            });
+        });
+
+        if let Some(count) = checking_updates {
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(16.0).color(theme::ACCENT));
+                ui.add(
+                    Label::new(
+                        RichText::new(format!("正在检查 {count} 个模组的更新…"))
+                            .font(theme::regular(13.0))
+                            .color(theme::TEXT_SECONDARY),
+                    )
+                    .wrap_mode(TextWrapMode::Wrap),
+                );
+            });
+        } else if let Some(report) = report {
+            ui.add_space(8.0);
+            ui.add(
+                Label::new(
+                    RichText::new(format!(
+                        "已检查 {} 个模组：{} 个可更新，{} 个已是最新，{} 个本地版本更高，{} 个需要确认，{} 个检查失败。",
+                        report.checked,
+                        report.updates.len(),
+                        report.up_to_date,
+                        report.local_newer,
+                        report.unknown.len(),
+                        report.failed
+                    ))
+                    .font(theme::regular(13.0))
+                    .color(theme::TEXT_SECONDARY),
+                )
+                .wrap_mode(TextWrapMode::Wrap),
+            );
+            if report.without_nexus > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "另有 {} 个模组没有 Nexus 编号，未参与检查。",
+                        report.without_nexus
+                    ))
+                    .font(theme::regular(12.0))
+                    .color(theme::TEXT_MUTED),
+                );
+            }
+            if !report.errors.is_empty() {
+                ui.add_space(6.0);
+                for error in &report.errors {
+                    status_line(ui, error, theme::DANGER);
+                }
+            }
+            if !report.updates.is_empty() {
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(format!("可更新（{}）", report.updates.len()))
+                        .font(theme::bold(13.5))
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.add_space(2.0);
+                for entry in &report.updates {
+                    update_entry_row(ui, entry);
+                    ui.add_space(6.0);
+                }
+            }
+            if !report.unknown.is_empty() {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!("需要确认（{}）", report.unknown.len()))
+                        .font(theme::bold(13.5))
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.add_space(2.0);
+                for entry in &report.unknown {
+                    let detail = match &entry.nexus_version {
+                        Some(version) => format!(
+                            "已安装 v{}，Nexus v{}，版本格式无法自动比较。",
+                            entry.installed_version, version
+                        ),
+                        None => format!(
+                            "已安装 v{}，Nexus 未返回该模组的版本信息。",
+                            entry.installed_version
+                        ),
+                    };
+                    ui.add(
+                        Label::new(
+                            RichText::new(format!("{}：{detail}", entry.package_name))
+                                .font(theme::regular(12.5))
+                                .color(theme::TEXT_SECONDARY),
+                        )
+                        .wrap_mode(TextWrapMode::Wrap),
+                    );
+                    ui.add_space(3.0);
+                }
+            }
+        }
+    });
+    ui.add_space(16.0);
+}
+
+fn update_report_badge(report: &ModUpdateReport) -> (&'static str, Color32, Color32, Color32) {
+    if !report.updates.is_empty() {
+        (
+            "发现更新",
+            theme::WARNING,
+            Color32::from_rgb(255, 246, 224),
+            Color32::from_rgb(217, 146, 30),
+        )
+    } else if report.checked > 0 && report.failed == report.checked {
+        (
+            "检查失败",
+            theme::DANGER,
+            Color32::from_rgb(253, 236, 236),
+            theme::DANGER,
+        )
+    } else if report.failed > 0 {
+        (
+            "部分失败",
+            theme::WARNING,
+            Color32::from_rgb(255, 246, 224),
+            Color32::from_rgb(217, 146, 30),
+        )
+    } else if !report.unknown.is_empty() {
+        (
+            "需要确认",
+            theme::WARNING,
+            Color32::from_rgb(255, 246, 224),
+            Color32::from_rgb(217, 146, 30),
+        )
+    } else {
+        (
+            "没有发现更新",
+            theme::SUCCESS,
+            Color32::from_rgb(232, 247, 241),
+            Color32::from_rgb(34, 166, 123),
+        )
+    }
+}
+
+fn update_entry_row(ui: &mut Ui, entry: &ModUpdateEntry) {
+    Frame::new()
+        .fill(Color32::from_rgb(249, 248, 255))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(230, 226, 247)))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.add(
+                        Label::new(
+                            RichText::new(&entry.package_name)
+                                .font(theme::bold(13.5))
+                                .color(theme::TEXT_PRIMARY),
+                        )
+                        .wrap_mode(TextWrapMode::Wrap),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "已安装 v{} → Nexus v{}",
+                            entry.installed_version,
+                            entry.nexus_version.as_deref().unwrap_or("未知")
+                        ))
+                        .font(theme::regular(12.5))
+                        .color(theme::TEXT_SECONDARY),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if small_button(
+                        ui,
+                        Id::unique(("mods_update_open_files", entry.package_id)),
+                        "打开文件页",
+                        true,
+                    ) {
+                        ui.ctx()
+                            .open_url(OpenUrl::new_tab(nexus_mod_files_url(entry.nexus_mod_id)));
+                    }
+                });
+            });
+        });
+}
+
+fn nexus_mod_files_url(mod_id: u64) -> String {
+    format!("https://www.nexusmods.com/stardewvalley/mods/{mod_id}?tab=files")
 }
 
 fn path_line(
@@ -3036,8 +3643,8 @@ fn library_section(
     ui: &mut Ui,
     library: &ModLibrary,
     covers: &ModCoverCache,
-    has_key: bool,
     compact: bool,
+    checking_updates: Option<usize>,
     query: &mut String,
     action: &mut ModAction,
 ) {
@@ -3048,6 +3655,12 @@ fn library_section(
         .filter(|package| package.enabled)
         .count();
     let disabled_count = library.store.packages.len().saturating_sub(enabled_count);
+    let checkable_count = library
+        .store
+        .packages
+        .iter()
+        .filter(|package| package_cover_mod_id(package).is_some())
+        .count();
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("已导入的模组")
@@ -3075,6 +3688,14 @@ fn library_section(
                 disabled_count > 0,
             ) {
                 *action = ModAction::EnableAll;
+            }
+            if small_button(
+                ui,
+                Id::unique(MODS_CHECK_UPDATES_BUTTON_ID),
+                "检查更新",
+                checking_updates.is_none() && checkable_count > 0,
+            ) {
+                *action = ModAction::CheckUpdates;
             }
         });
     });
@@ -3223,7 +3844,7 @@ fn library_section(
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = MOD_GRID_GAP;
             for package in row {
-                let cover = covers.state(package_cover_mod_id(package), has_key);
+                let cover = covers.state(package_cover_mod_id(package), covers.has_key);
                 package_grid_card(ui, package, cover, card_width, card_height, action);
             }
         });
@@ -3885,6 +4506,20 @@ mod tests {
         let game = temp.0.join("game");
         fs::create_dir_all(&game).expect("create fake game");
         game
+    }
+
+    fn update_candidate(
+        package_id: u64,
+        package_name: &str,
+        installed_version: &str,
+        nexus_mod_id: u64,
+    ) -> ModUpdateCandidate {
+        ModUpdateCandidate {
+            package_id,
+            package_name: package_name.to_owned(),
+            installed_version: installed_version.to_owned(),
+            nexus_mod_id,
+        }
     }
 
     fn run_mods_frame(
@@ -5056,6 +5691,247 @@ mod tests {
         );
         assert!(!game.join("Mods").join("DemoMod").exists());
         assert!(!game.join("Mods").join("SecondMod").exists());
+    }
+
+    #[test]
+    fn version_comparison_handles_trailing_zeros_prereleases_and_unknown_formats() {
+        let cases = [
+            ("1.0.0", "1", VersionComparison::Same),
+            ("3.2.0", "3.2", VersionComparison::Same),
+            ("1.0.0.0.0", "1", VersionComparison::Same),
+            ("1.0.0", "1.0.0+build.4", VersionComparison::Same),
+            ("1.1.1", "1.1.0", VersionComparison::LocalNewer),
+            ("1.18.4", "1.18.4-beta1", VersionComparison::LocalNewer),
+            ("1.0.0", "1.0.0-beta1", VersionComparison::LocalNewer),
+            ("1.0.0-beta1", "1.0.0", VersionComparison::NexusNewer),
+            ("v1.2.0", "1.3.0", VersionComparison::NexusNewer),
+            ("2.0.0", "v1.9.9", VersionComparison::LocalNewer),
+            ("1.0.0.1", "1.0.0", VersionComparison::LocalNewer),
+            (
+                "1.0.0-beta.2",
+                "1.0.0-beta.10",
+                VersionComparison::NexusNewer,
+            ),
+            ("1.0.0-beta1", "1.0.0-alpha9", VersionComparison::LocalNewer),
+            ("nightly", "1.0.0", VersionComparison::Unknown),
+            ("1.0.0", "", VersionComparison::Unknown),
+            ("1.0.0-", "1.0.0", VersionComparison::Unknown),
+            ("1.0.0-beta?", "1.0.0-beta1", VersionComparison::Unknown),
+        ];
+        for (installed, nexus, expected) in cases {
+            assert_eq!(
+                compare_installed_with_nexus(installed, nexus),
+                expected,
+                "comparison for installed {installed:?} and Nexus {nexus:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_report_classifies_candidates_and_batches_unique_ids() {
+        let candidates = vec![
+            update_candidate(1, "Alpha", "1.0.0", 10),
+            update_candidate(2, "Beta", "1.1.1", 20),
+            update_candidate(3, "Gamma", "2.0.0", 30),
+            update_candidate(4, "Delta", "1.0.0", 40),
+            update_candidate(5, "Epsilon", "nightly", 50),
+            update_candidate(6, "Zeta", "1.0.0", 60),
+        ];
+        let mut delivered_chunks = Vec::new();
+        let report = build_mod_update_report(&candidates, 3, 2, |ids| {
+            delivered_chunks.push(ids.to_vec());
+            Ok(ids
+                .iter()
+                .filter_map(|mod_id| {
+                    let version = match *mod_id {
+                        10 => Some("1"),
+                        20 => Some("1.1.2"),
+                        30 => Some("1.5.0"),
+                        40 => Some("next"),
+                        50 => Some("1.0.0"),
+                        _ => None,
+                    }?;
+                    Some(NexusModVersion {
+                        mod_id: *mod_id,
+                        version: version.to_owned(),
+                    })
+                })
+                .collect())
+        });
+
+        assert_eq!(
+            delivered_chunks,
+            vec![vec![10, 20], vec![30, 40], vec![50, 60]]
+        );
+        assert_eq!(report.checked, 6);
+        assert_eq!(report.without_nexus, 3);
+        assert_eq!(report.up_to_date, 1);
+        assert_eq!(report.local_newer, 1);
+        assert_eq!(report.failed, 0);
+        assert!(report.errors.is_empty());
+        assert_eq!(report.updates.len(), 1);
+        assert_eq!(report.updates[0].package_name, "Beta");
+        assert_eq!(report.updates[0].installed_version, "1.1.1");
+        assert_eq!(report.updates[0].nexus_version.as_deref(), Some("1.1.2"));
+        assert_eq!(report.updates[0].nexus_mod_id, 20);
+        assert_eq!(report.unknown.len(), 3);
+        assert_eq!(report.unknown[0].package_name, "Delta");
+        assert_eq!(report.unknown[0].nexus_version.as_deref(), Some("next"));
+        assert_eq!(report.unknown[1].package_name, "Epsilon");
+        assert_eq!(report.unknown[1].nexus_version.as_deref(), Some("1.0.0"));
+        assert_eq!(report.unknown[2].package_name, "Zeta");
+        assert_eq!(report.unknown[2].nexus_version, None);
+    }
+
+    #[test]
+    fn update_report_counts_failed_chunks_once_per_error() {
+        let candidates = vec![
+            update_candidate(1, "Alpha", "1.0.0", 10),
+            update_candidate(2, "Beta", "1.0.0", 20),
+            update_candidate(3, "Gamma", "1.0.0", 30),
+        ];
+        let mut attempts = 0usize;
+        let report = build_mod_update_report(
+            &candidates,
+            0,
+            1,
+            |_ids| -> Result<Vec<NexusModVersion>, String> {
+                attempts += 1;
+                Err("Nexus Mods 暂时不可用。".to_owned())
+            },
+        );
+        assert_eq!(attempts, 3);
+        assert_eq!(report.checked, 3);
+        assert_eq!(report.failed, 3);
+        assert!(report.updates.is_empty());
+        assert!(report.unknown.is_empty());
+        assert_eq!(report.up_to_date, 0);
+        assert_eq!(report.errors, vec!["Nexus Mods 暂时不可用。".to_owned()]);
+    }
+
+    #[test]
+    fn manage_page_update_check_requires_api_key_without_starting_job() {
+        let (temp, manager_root) = two_package_library("manage-updates-no-key");
+        let game = fake_game(&temp);
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut manager = ModManager::from_root(manager_root);
+        manager.ensure_loaded();
+        manager.library.as_mut().expect("library").store.packages[0].components[0].nexus_mod_id =
+            Some(1915);
+
+        let texts = run_mods_frame(&ctx, &mut manager, &game);
+        let button = ctx
+            .read_response(Id::unique(MODS_CHECK_UPDATES_BUTTON_ID))
+            .expect("check updates button")
+            .rect;
+        assert!(button.is_positive());
+        assert!(
+            texts
+                .iter()
+                .any(|text| matches!(text.as_str(), "全部启用" | "全部停用" | "检查更新")),
+            "unexpected library actions: {texts:#?}"
+        );
+
+        click_mods_at(&ctx, &mut manager, &game, button.center(), 1.0);
+        let texts = run_mods_frame_events(&ctx, &mut manager, &game, Vec::new(), 1.5);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("尚未配置 Nexus Mods API Key")),
+            "missing API key feedback: {texts:#?}"
+        );
+        assert!(manager.update_job.is_none());
+        assert!(manager.update_report.is_none());
+    }
+
+    #[test]
+    fn manage_page_renders_update_report_and_file_page_action() {
+        let (temp, manager_root) = two_package_library("manage-updates-report");
+        let game = fake_game(&temp);
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut manager = ModManager::from_root(manager_root);
+        manager.update_report = Some(ModUpdateReport {
+            checked: 3,
+            updates: vec![ModUpdateEntry {
+                package_id: 99,
+                package_name: "Imaginary Update Mod".to_owned(),
+                installed_version: "1.0.0".to_owned(),
+                nexus_version: Some("1.2.0".to_owned()),
+                nexus_mod_id: 1915,
+            }],
+            up_to_date: 1,
+            local_newer: 0,
+            unknown: vec![ModUpdateEntry {
+                package_id: 100,
+                package_name: "Imaginary Unknown Mod".to_owned(),
+                installed_version: "0.9.0".to_owned(),
+                nexus_version: Some("next".to_owned()),
+                nexus_mod_id: 541,
+            }],
+            failed: 1,
+            without_nexus: 2,
+            errors: vec!["无法连接 Nexus Mods：测试错误".to_owned()],
+        });
+
+        let texts = run_mods_frame(&ctx, &mut manager, &game);
+        for expected in [
+            "更新检查",
+            "发现更新",
+            "可更新（1）",
+            "Imaginary Update Mod",
+            "已安装 v1.0.0 → Nexus v1.2.0",
+            "打开文件页",
+            "需要确认（1）",
+            "Imaginary Unknown Mod：已安装 v0.9.0，Nexus vnext，版本格式无法自动比较。",
+            "无法连接 Nexus Mods：测试错误",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing update report text {expected:?} in {texts:#?}"
+            );
+        }
+        assert!(texts.iter().any(|text| text.contains(
+            "已检查 3 个模组：1 个可更新，1 个已是最新，0 个本地版本更高，1 个需要确认，1 个检查失败。"
+        )));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("另有 2 个模组没有 Nexus 编号，未参与检查。"))
+        );
+        assert!(
+            ctx.read_response(Id::unique(("mods_update_open_files", 99)))
+                .is_some()
+        );
+        assert_eq!(
+            nexus_mod_files_url(1915),
+            "https://www.nexusmods.com/stardewvalley/mods/1915?tab=files"
+        );
+    }
+
+    #[test]
+    fn library_changes_clear_stale_update_results() {
+        let (temp, manager_root) = two_package_library("manage-updates-clear");
+        let game = fake_game(&temp);
+        let mut manager = ModManager::from_root(manager_root);
+        manager.ensure_loaded();
+
+        manager.update_report = Some(ModUpdateReport::default());
+        manager.reload_library();
+        assert!(manager.update_report.is_none());
+
+        let extra = temp.0.join("Third Mod-3.zip");
+        write_demo_archive(&extra, "ThirdMod", "Third Mod", "Example.ThirdMod");
+        manager.update_report = Some(ModUpdateReport::default());
+        let _ = manager.import_paths_summary(&[extra], false);
+        assert!(manager.update_report.is_none());
+        assert_eq!(manager.package_count().expect("package count"), 3);
+
+        manager.update_report = Some(ModUpdateReport::default());
+        manager.handle_action(ModAction::Remove(1), &game, None);
+        assert!(manager.update_report.is_none());
+        assert_eq!(manager.package_count().expect("package count"), 2);
     }
 
     #[test]

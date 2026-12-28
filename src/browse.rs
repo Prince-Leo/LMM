@@ -62,6 +62,17 @@ query BrowseMods($filter: ModsFilter, $sort: [ModsSort!], $offset: Int, $count: 
   }
 }
 "#;
+const UPDATE_QUERY: &str = r#"
+query InstalledModVersions($filter: ModsFilter, $count: Int) {
+  mods(filter: $filter, count: $count) {
+    nodes {
+      modId
+      version
+    }
+  }
+}
+"#;
+const UPDATE_RESPONSE_LIMIT: u64 = 2 * 1024 * 1024;
 const REFRESH_BUTTON_ID: &str = "browse_refresh_button";
 const RETRY_BUTTON_ID: &str = "browse_retry_button";
 const GO_SETTINGS_BUTTON_ID: &str = "browse_go_settings_button";
@@ -327,6 +338,26 @@ struct GraphqlEnvelope<T> {
     data: Option<T>,
     #[serde(default)]
     errors: Vec<GraphqlError>,
+}
+
+/// Nexus Mods 页面上当前发布的版本号。这里只用于和已安装版本比较，不包含文件下载信息。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct NexusModVersion {
+    #[serde(rename = "modId")]
+    pub(crate) mod_id: u64,
+    #[serde(default)]
+    pub(crate) version: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateModsData {
+    mods: UpdateModNodes,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateModNodes {
+    #[serde(default)]
+    nodes: Vec<NexusModVersion>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1557,6 +1588,45 @@ fn fetch_mods(request: &BrowseRequest, key: &str) -> Result<ModPage, Failure> {
     parse_mods_json(&body)
 }
 
+/// 批量读取 Nexus 页面上这些模组的当前版本。空列表不发出请求。
+pub(crate) fn fetch_nexus_mod_versions(
+    mod_ids: &[u64],
+    key: &str,
+) -> Result<Vec<NexusModVersion>, String> {
+    if mod_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    fetch_nexus_mod_versions_at(GRAPHQL_URL, mod_ids, key).map_err(|failure| failure.message)
+}
+
+fn fetch_nexus_mod_versions_at(
+    url: &str,
+    mod_ids: &[u64],
+    key: &str,
+) -> Result<Vec<NexusModVersion>, Failure> {
+    let body = serde_json::to_vec(&update_request_body(mod_ids)).map_err(|error| Failure {
+        message: format!("构建 Nexus Mods 更新检查请求失败：{error}"),
+        authentication: false,
+    })?;
+    let mut response = http_agent()
+        .post(url)
+        .header("apikey", key)
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json")
+        .send(body.as_slice())
+        .map_err(classify_api_error)?;
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(UPDATE_RESPONSE_LIMIT)
+        .read_to_string()
+        .map_err(|error| Failure {
+            message: format!("读取 Nexus Mods 更新信息失败：{error}"),
+            authentication: false,
+        })?;
+    parse_update_versions_json(&body)
+}
+
 fn parse_account_json(body: &str) -> Result<NexusAccount, String> {
     serde_json::from_str(body).map_err(|error| format!("解析 Nexus Mods 验证结果失败：{error}"))
 }
@@ -1597,6 +1667,24 @@ fn parse_mods_json(body: &str) -> Result<ModPage, Failure> {
     })
 }
 
+fn parse_update_versions_json(body: &str) -> Result<Vec<NexusModVersion>, Failure> {
+    let envelope: GraphqlEnvelope<UpdateModsData> =
+        serde_json::from_str(body).map_err(|error| Failure {
+            message: format!("解析 Nexus Mods 更新信息失败：{error}"),
+            authentication: false,
+        })?;
+    if let Some(error) = envelope.errors.first() {
+        return Err(graphql_failure(&error.message));
+    }
+    envelope
+        .data
+        .map(|data| data.mods.nodes)
+        .ok_or_else(|| Failure {
+            message: "Nexus Mods 未返回更新信息。".to_owned(),
+            authentication: false,
+        })
+}
+
 fn graphql_failure(message: &str) -> Failure {
     let message = message.trim();
     let lower = message.to_ascii_lowercase();
@@ -1635,6 +1723,36 @@ fn mods_request_body(request: &BrowseRequest) -> Value {
             "sort": request.sort.graphql_variable(),
             "offset": offset,
             "count": PAGE_SIZE as u64,
+        }
+    })
+}
+
+fn update_request_body(mod_ids: &[u64]) -> Value {
+    let mut unique = Vec::with_capacity(mod_ids.len());
+    for mod_id in mod_ids {
+        if !unique.contains(mod_id) {
+            unique.push(*mod_id);
+        }
+    }
+    let branches: Vec<Value> = unique
+        .iter()
+        .map(|mod_id| {
+            json!({
+                "op": "AND",
+                "gameDomainName": [{"value": STARDEW_DOMAIN, "op": "EQUALS"}],
+                "gameId": [{"value": STARDEW_GAME_ID.to_string(), "op": "EQUALS"}],
+                "modId": [{"value": mod_id.to_string(), "op": "EQUALS"}]
+            })
+        })
+        .collect();
+    json!({
+        "query": UPDATE_QUERY,
+        "variables": {
+            "filter": {
+                "op": "AND",
+                "filter": [{"op": "OR", "filter": branches}]
+            },
+            "count": unique.len(),
         }
     })
 }
@@ -2668,8 +2786,10 @@ fn card_tooltip(module: &NexusMod) -> String {
 #[cfg(test)]
 mod tests {
     use std::{
-        io::Cursor,
+        io::{Cursor, Read, Write},
+        net::TcpListener,
         sync::atomic::{AtomicU64, Ordering},
+        thread,
         time::{SystemTime, UNIX_EPOCH},
     };
 
@@ -3469,6 +3589,180 @@ mod tests {
             ctx.read_response(Id::unique(NEXUS_CLEAR_BUTTON_ID))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn update_request_batches_unique_mod_ids_with_game_scope() {
+        let request = update_request_body(&[239, 541, 239]);
+        assert_eq!(request["variables"]["count"], 2);
+        let filter = &request["variables"]["filter"];
+        assert_eq!(filter["op"], "AND");
+        let branches = filter["filter"][0]["filter"]
+            .as_array()
+            .expect("OR branches");
+        assert_eq!(branches.len(), 2);
+        for (branch, expected_id) in branches.iter().zip(["239", "541"]) {
+            assert_eq!(branch["op"], "AND");
+            assert_eq!(branch["gameDomainName"][0]["value"], STARDEW_DOMAIN);
+            assert_eq!(branch["gameId"][0]["value"], STARDEW_GAME_ID.to_string());
+            assert_eq!(branch["gameId"][0]["op"], "EQUALS");
+            assert_eq!(branch["modId"][0]["value"], expected_id);
+            assert_eq!(branch["modId"][0]["op"], "EQUALS");
+            assert!(branch.get("adultContent").is_none());
+        }
+        assert_eq!(
+            request["variables"]["filter"]["filter"]
+                .as_array()
+                .expect("filter clauses")
+                .len(),
+            1
+        );
+        assert!(
+            request["query"]
+                .as_str()
+                .expect("query string")
+                .contains("modId")
+        );
+    }
+
+    #[test]
+    fn update_response_parses_versions_and_classifies_authentication_errors() {
+        let body = json!({
+            "data": {
+                "mods": {
+                    "nodes": [
+                        {"modId": 1915, "version": "2.9.1"},
+                        {"modId": 541, "version": "1.55.0"}
+                    ]
+                }
+            }
+        })
+        .to_string();
+        let versions = parse_update_versions_json(&body).expect("parse update versions");
+        assert_eq!(
+            versions,
+            vec![
+                NexusModVersion {
+                    mod_id: 1915,
+                    version: "2.9.1".to_owned(),
+                },
+                NexusModVersion {
+                    mod_id: 541,
+                    version: "1.55.0".to_owned(),
+                },
+            ]
+        );
+
+        let empty = parse_update_versions_json(r#"{"data":{"mods":{"nodes":[]}}}"#)
+            .expect("empty update response");
+        assert!(empty.is_empty());
+
+        let failure = parse_update_versions_json(
+            r#"{"errors":[{"message":"Please provide a valid API Key"}]}"#,
+        )
+        .expect_err("GraphQL authentication errors must be surfaced");
+        assert!(failure.authentication);
+        assert!(failure.message.contains("API Key"));
+
+        let missing = parse_update_versions_json(r#"{"data":null}"#)
+            .expect_err("missing update data must be an error");
+        assert!(missing.message.contains("未返回更新信息"));
+    }
+
+    #[test]
+    fn update_version_fetch_posts_ids_and_returns_parsed_versions() {
+        let response_body = json!({
+            "data": {
+                "mods": {
+                    "nodes": [
+                        {"modId": 1915, "version": "2.9.1"},
+                        {"modId": 541, "version": "1.55.0"}
+                    ]
+                }
+            }
+        })
+        .to_string();
+        let (base_url, server) = spawn_json_server("200 OK", response_body);
+        let versions = fetch_nexus_mod_versions_at(
+            &format!("{base_url}/graphql"),
+            &[1915, 541],
+            "test-update-key",
+        )
+        .expect("fetch update versions");
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].mod_id, 1915);
+        assert_eq!(versions[0].version, "2.9.1");
+
+        let request = server.join().expect("join update server");
+        let (head, body) = request
+            .split_once("\r\n\r\n")
+            .expect("split update request");
+        let head = head.to_ascii_lowercase();
+        assert!(head.starts_with("post /graphql http/1.1"));
+        assert!(head.contains("\r\napikey: test-update-key"));
+        assert!(head.contains("\r\naccept: application/json"));
+        assert!(head.contains("\r\ncontent-type: application/json"));
+        let payload: Value = serde_json::from_str(body).expect("parse update request body");
+        assert_eq!(payload["variables"]["count"], 2);
+        assert_eq!(
+            payload["variables"]["filter"]["filter"][0]["filter"][0]["modId"][0]["value"],
+            "1915"
+        );
+    }
+
+    fn spawn_json_server(
+        status: &'static str,
+        response_body: String,
+    ) -> (String, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let address = listener.local_addr().expect("listener address");
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set read timeout");
+            let mut data = Vec::new();
+            let mut buffer = [0u8; 4096];
+            let mut expected = None;
+            loop {
+                let read = stream.read(&mut buffer).expect("read request");
+                if read == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buffer[..read]);
+                if expected.is_none()
+                    && let Some(header_end) = data
+                        .windows(b"\r\n\r\n".len())
+                        .position(|window| window == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&data[..header_end]);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let lower = line.to_ascii_lowercase();
+                            lower
+                                .strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    expected = Some(header_end + 4 + length);
+                }
+                if expected.is_some_and(|length| data.len() >= length) {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write response");
+            stream.flush().expect("flush response");
+            String::from_utf8_lossy(&data).into_owned()
+        });
+        (format!("http://{address}"), handle)
     }
 
     #[test]

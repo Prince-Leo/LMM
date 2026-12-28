@@ -21,6 +21,7 @@ use crate::{
     localize::{AiSettings, LocalizationManager},
     mods::{self, ModManager},
     nxm, stardew, theme,
+    workshop::WorkshopPage,
 };
 
 const PATH_INPUT_ID: &str = "settings_path_input";
@@ -31,6 +32,8 @@ const MANAGE_GO_SETTINGS_BUTTON_ID: &str = "manage_go_settings_button";
 const SETTINGS_OPEN_GAME_FOLDER_BUTTON_ID: &str = "settings_open_game_folder_button";
 const HOME_STEAM_BUTTON_ID: &str = "home_launch_steam_button";
 const HOME_SMAPI_BUTTON_ID: &str = "home_launch_smapi_button";
+const WORKSHOP_ENTRY_BUTTON_ID: &str = "workshop_entry_button";
+const WORKSHOP_ENTRY_HEIGHT: f32 = 34.0;
 
 const SIDEBAR_GUTTER: f32 = 24.0;
 const BRAND_LOGO_SIZE: f32 = 44.0;
@@ -128,6 +131,20 @@ fn navigation_metrics(sidebar_height: f32) -> (f32, f32) {
     } else {
         (NAV_ITEM_HEIGHT, NAV_ITEM_GAP)
     }
+}
+
+fn workshop_entry_rect(sidebar_rect: Rect) -> Rect {
+    let footer_line_y = sidebar_rect.bottom() - 62.0;
+    Rect::from_min_size(
+        pos2(
+            sidebar_rect.left() + NAV_SIDE_MARGIN,
+            footer_line_y - 10.0 - WORKSHOP_ENTRY_HEIGHT,
+        ),
+        vec2(
+            sidebar_rect.width() - NAV_SIDE_MARGIN * 2.0,
+            WORKSHOP_ENTRY_HEIGHT,
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -334,6 +351,8 @@ pub struct LmmApp {
     nexus_key: NexusKeySettings,
     ai_settings: AiSettings,
     localization: LocalizationManager,
+    workshop: WorkshopPage,
+    workshop_open: bool,
     about: AboutPage,
     backup: BackupManager,
     downloads: DownloadManager,
@@ -401,6 +420,8 @@ impl LmmApp {
             nexus_key: NexusKeySettings::default(),
             ai_settings: AiSettings::default(),
             localization: LocalizationManager::default(),
+            workshop: WorkshopPage::default(),
+            workshop_open: false,
             about: AboutPage::default(),
             backup: BackupManager::default(),
             downloads: DownloadManager::default(),
@@ -707,7 +728,71 @@ impl LmmApp {
 
         self.brand(&painter, rect);
         self.navigation(ui, &painter, rect);
+        self.workshop_entry(ui, &painter, rect);
         self.footer(&painter, rect);
+    }
+
+    fn workshop_entry(&mut self, ui: &mut Ui, painter: &egui::Painter, rect: Rect) {
+        let entry_rect = workshop_entry_rect(rect);
+        let response = ui
+            .interact(
+                entry_rect,
+                Id::unique(WORKSHOP_ENTRY_BUTTON_ID),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let hover =
+            ui.ctx()
+                .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.10);
+        painter.add(
+            Shadow {
+                offset: [0, 6],
+                blur: 16,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(61, 46, 196, (72.0 * hover.max(0.4)) as u8),
+            }
+            .as_shape(entry_rect, CornerRadius::same(10)),
+        );
+        icons::gradient_round_rect(
+            painter,
+            entry_rect,
+            10.0,
+            Color32::from_rgb(137, 122, 252),
+            Color32::from_rgb(91, 76, 226),
+        );
+        if hover > 0.0 {
+            painter.rect_filled(
+                entry_rect,
+                CornerRadius::same(10),
+                Color32::from_rgba_unmultiplied(255, 255, 255, (18.0 * hover).round() as u8),
+            );
+        }
+        painter.rect_stroke(
+            entry_rect,
+            CornerRadius::same(10),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 40)),
+            StrokeKind::Inside,
+        );
+        icons::paint_sparkle(
+            painter,
+            pos2(entry_rect.left() + 22.0, entry_rect.center().y),
+            7.8,
+            Color32::WHITE,
+        );
+        painter.text(
+            pos2(entry_rect.left() + 40.0, entry_rect.center().y),
+            Align2::LEFT_CENTER,
+            "制作工坊",
+            theme::bold(13.5),
+            Color32::WHITE,
+        );
+        if response
+            .on_hover_text("无需写代码，生成 Content Patcher 内容替换模组")
+            .clicked()
+        {
+            self.workshop_open = true;
+            ui.ctx().request_repaint();
+        }
     }
 
     fn brand(&self, painter: &egui::Painter, rect: Rect) {
@@ -1693,6 +1778,28 @@ impl LmmApp {
             ctx.request_repaint();
         }
 
+        if self.workshop_open {
+            let game_dir = self
+                .applied_path
+                .as_deref()
+                .map(Path::new)
+                .filter(|directory| stardew::looks_like_game_dir(directory))
+                .map(Path::to_path_buf);
+            let close_requested = egui::CentralPanel::default()
+                .frame(Frame::NONE.fill(theme::CONTENT_BG))
+                .show(ui, |ui| {
+                    let rect = ui.max_rect();
+                    self.workshop
+                        .show(ui, rect, game_dir.as_deref(), &mut self.mods)
+                })
+                .inner;
+            if close_requested {
+                self.workshop_open = false;
+                ctx.request_repaint();
+            }
+            return;
+        }
+
         let editing_text = ui.memory(|memory| {
             memory.has_focus(Id::unique(PATH_INPUT_ID))
                 || memory.has_focus(Id::unique(mods::MODS_SEARCH_INPUT_ID))
@@ -2218,6 +2325,14 @@ mod tests {
             last_bottom <= 600.0 - 62.0 - 10.0,
             "last nav item bottom = {last_bottom}"
         );
+        let sidebar = Rect::from_min_size(Pos2::ZERO, vec2(theme::SIDEBAR_WIDTH, 600.0));
+        let workshop = workshop_entry_rect(sidebar);
+        assert!(
+            last_bottom <= workshop.top() - 1.0,
+            "workshop entry overlaps navigation: nav bottom = {last_bottom}, entry top = {}",
+            workshop.top()
+        );
+        assert!(workshop.bottom() <= 600.0 - 62.0);
     }
 
     #[test]
@@ -2311,6 +2426,50 @@ mod tests {
                 .is_some()
         );
         assert!(!texts.iter().any(|text| text == "欢迎使用"));
+    }
+
+    #[test]
+    fn workshop_entry_opens_whole_window_builder_and_back_restores_navigation() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut app = LmmApp::default();
+        run_frame(&ctx, &mut app, Vec::new(), 0.0);
+        let entry = ctx
+            .read_response(Id::unique(WORKSHOP_ENTRY_BUTTON_ID))
+            .expect("workshop entry")
+            .rect;
+        click_at(&ctx, &mut app, entry.center(), 0.5);
+        assert!(app.workshop_open);
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 1.1);
+        for expected in [
+            "制作工坊",
+            "把图片变成 Content Patcher 内容包",
+            "第 1 步 · 作品信息",
+            "第 2 步 · 选择要替换的游戏素材",
+            "作品清单",
+            "生成模组",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:#?}"
+            );
+        }
+        for hidden in ["导航", "首页", "游览", "备份", "关于"] {
+            assert!(
+                !texts.iter().any(|text| text == hidden),
+                "navigation should be hidden, found {hidden:?}"
+            );
+        }
+        let back = ctx
+            .read_response(Id::unique(crate::workshop::WORKSHOP_BACK_BUTTON_ID))
+            .expect("workshop back button")
+            .rect;
+        assert!(back.left() < theme::SIDEBAR_WIDTH);
+        click_at(&ctx, &mut app, back.center(), 2.0);
+        assert!(!app.workshop_open);
+        let texts = run_frame(&ctx, &mut app, Vec::new(), 3.0);
+        assert!(texts.iter().any(|text| text == "导航"));
+        assert!(texts.iter().any(|text| text == "首页"));
     }
 
     #[test]

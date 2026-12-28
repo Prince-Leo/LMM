@@ -2594,6 +2594,33 @@ impl ModManager {
         self.notice = Some((text, color));
     }
 
+    /// 导入制作工坊刚生成的模组包，并把结果留在管理页提示中。
+    pub(crate) fn import_generated_archive(&mut self, path: &Path) -> Result<String, String> {
+        self.ensure_loaded();
+        if let Some(error) = &self.load_error {
+            let error = error.clone();
+            self.notice = Some((format!("导入失败：{error}"), theme::DANGER));
+            return Err(error);
+        }
+        let result = match self.library.as_mut() {
+            Some(library) => library.import_archive(path),
+            None => Err("模组库尚未加载。".to_owned()),
+        };
+        match &result {
+            Ok(name) => {
+                self.notice = Some((
+                    format!("已把“{name}”导入模组库，开关默认关闭。"),
+                    theme::SUCCESS,
+                ));
+            }
+            Err(error) => {
+                self.notice = Some((format!("导入失败：{error}"), theme::DANGER));
+            }
+        }
+        self.refresh_candidates();
+        result
+    }
+
     fn import_paths_summary(&mut self, paths: &[PathBuf], all: bool) -> (String, Color32) {
         let mut imported = 0usize;
         let mut imported_names = Vec::new();

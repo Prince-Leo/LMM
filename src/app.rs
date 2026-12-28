@@ -1897,7 +1897,7 @@ fn source_badge(ui: &mut Ui, source: PathSource) {
     pill_badge(ui, label, foreground, background, dot);
 }
 
-fn action_button_size(ui: &Ui, label: &str, kind: ButtonKind) -> Vec2 {
+pub(crate) fn action_button_size(ui: &Ui, label: &str, kind: ButtonKind) -> Vec2 {
     let label_font = match kind {
         ButtonKind::Primary => theme::bold(14.0),
         ButtonKind::Secondary => theme::regular(14.0),

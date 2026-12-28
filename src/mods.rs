@@ -17,7 +17,7 @@ use eframe::egui::{
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    app::{ButtonKind, action_button, pill_badge, settings_card_frame},
+    app::{ButtonKind, action_button, action_button_size, pill_badge, settings_card_frame},
     browse::{CoverState, cover_uv, fetch_nexus_mod_cover, small_button},
     config, icons,
     localize::LocalizationTarget,
@@ -2318,24 +2318,11 @@ impl ModManager {
                     .show(ui, |ui| {
                         ui.set_width(width);
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("管理")
-                                    .font(theme::bold(30.0))
-                                    .color(theme::TEXT_PRIMARY),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if action_button(
-                                    ui,
-                                    Id::unique(MODS_IMPORT_LOCAL_BUTTON_ID),
-                                    "导入模组",
-                                    ButtonKind::Primary,
-                                    true,
-                                ) {
-                                    action = ModAction::ImportLocal;
-                                }
-                            });
-                        });
+                        ui.label(
+                            RichText::new("管理")
+                                .font(theme::bold(30.0))
+                                .color(theme::TEXT_PRIMARY),
+                        );
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new("模组库保存完整文件和配置，游戏 Mods 只使用目录联接。")
@@ -2897,12 +2884,28 @@ fn library_section(
             ui.add(
                 Label::new(
                     RichText::new(
-                        "请先到“下载”页导入下载文件夹中的模组压缩包，再回到这里打开卡片上的开关即可部署到游戏。下载的文件会先留在 Downloads，不会自动安装。",
+                        "点击“导入模组”选择本地压缩包，或到“下载”页导入下载文件夹中的模组压缩包，再回到这里打开卡片上的开关即可部署到游戏。导入的模组默认关闭，下载的文件会先留在 Downloads，不会自动安装。",
                     )
                     .font(theme::regular(13.0))
                     .color(theme::TEXT_SECONDARY),
                 )
                 .wrap_mode(TextWrapMode::Wrap),
+            );
+            ui.add_space(12.0);
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 42.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    if action_button(
+                        ui,
+                        Id::unique(MODS_IMPORT_LOCAL_BUTTON_ID),
+                        "导入模组",
+                        ButtonKind::Primary,
+                        true,
+                    ) {
+                        *action = ModAction::ImportLocal;
+                    }
+                },
             );
         });
         return;
@@ -2911,13 +2914,27 @@ fn library_section(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let clear_reserved = if query.is_empty() { 0.0 } else { 64.0 };
-        let search_width = (ui.available_width() - clear_reserved).max(160.0);
+        let import_width = action_button_size(ui, "导入模组", ButtonKind::Primary).x;
+        let gap_width = if query.is_empty() { 8.0 } else { 16.0 };
+        let search_width =
+            (ui.available_width() - clear_reserved - import_width - gap_width).max(160.0);
         mod_search_field(ui, query, search_width);
         if !query.is_empty()
             && small_button(ui, Id::unique(MODS_SEARCH_CLEAR_BUTTON_ID), "清空", true)
         {
             query.clear();
         }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if action_button(
+                ui,
+                Id::unique(MODS_IMPORT_LOCAL_BUTTON_ID),
+                "导入模组",
+                ButtonKind::Primary,
+                true,
+            ) {
+                *action = ModAction::ImportLocal;
+            }
+        });
     });
     ui.add_space(10.0);
     let total = library.store.packages.len();
@@ -4560,10 +4577,14 @@ mod tests {
             ctx.read_response(Id::unique("mods_open_game_mods_folder"))
                 .is_some()
         );
-        assert!(
-            ctx.read_response(Id::unique(MODS_IMPORT_LOCAL_BUTTON_ID))
-                .is_some()
-        );
+        let import_button = ctx
+            .read_response(Id::unique(MODS_IMPORT_LOCAL_BUTTON_ID))
+            .expect("local import button");
+        let search_input = ctx
+            .read_response(Id::unique(MODS_SEARCH_INPUT_ID))
+            .expect("mod search input");
+        assert!(import_button.rect.left() >= search_input.rect.right());
+        assert!((import_button.rect.center().y - search_input.rect.center().y).abs() < 8.0);
         assert!(ctx.read_response(Id::unique(("mods_remove", 1))).is_some());
         assert!(
             ctx.read_response(Id::unique(("mods_import", "Second Mod-2.zip")))

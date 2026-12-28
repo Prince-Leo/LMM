@@ -44,6 +44,8 @@ const MOD_SEARCH_EXTRA_WIDTH: f32 = 24.0;
 const MODS_SEARCH_CLEAR_BUTTON_ID: &str = "mods_search_clear_button";
 const MODS_EMPTY_SEARCH_CLEAR_BUTTON_ID: &str = "mods_search_empty_clear_button";
 const MODS_IMPORT_LOCAL_BUTTON_ID: &str = "mods_import_local_button";
+const MODS_ENABLE_ALL_BUTTON_ID: &str = "mods_enable_all_button";
+const MODS_DISABLE_ALL_BUTTON_ID: &str = "mods_disable_all_button";
 pub(crate) const MODS_SEARCH_INPUT_ID: &str = "mods_search_input";
 
 fn store_version() -> u32 {
@@ -119,6 +121,11 @@ impl ModStore {
         }
         Ok(())
     }
+}
+
+struct BulkToggleResult {
+    changed: usize,
+    failures: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -837,6 +844,68 @@ impl ModLibrary {
         }
         self.store = new_store;
         Ok(())
+    }
+
+    /// 按依赖顺序尝试启用所有关闭的模组，返回成功数量和最终仍失败的项。
+    fn enable_all_packages(&mut self, game_dir: &Path) -> BulkToggleResult {
+        let mut pending: Vec<(u64, String)> = self
+            .store
+            .packages
+            .iter()
+            .filter(|package| !package.enabled)
+            .map(|package| (package.id, package.name.clone()))
+            .collect();
+        let mut changed = 0usize;
+        let mut failures = Vec::new();
+        while !pending.is_empty() {
+            let mut next = Vec::new();
+            let mut progressed = false;
+            for (id, name) in pending {
+                match self.enable_package(id, game_dir) {
+                    Ok(()) => {
+                        changed += 1;
+                        progressed = true;
+                    }
+                    Err(error) => next.push((id, name, error)),
+                }
+            }
+            if next.is_empty() {
+                failures.clear();
+                break;
+            }
+            if !progressed {
+                failures = next
+                    .into_iter()
+                    .map(|(_, name, error)| (name, error))
+                    .collect();
+                break;
+            }
+            pending = next
+                .into_iter()
+                .map(|(id, name, _error)| (id, name))
+                .collect();
+        }
+        BulkToggleResult { changed, failures }
+    }
+
+    /// 停用所有已开启的模组；单个失败不会阻止继续处理其他模组。
+    fn disable_all_packages(&mut self, game_dir: &Path) -> BulkToggleResult {
+        let enabled: Vec<(u64, String)> = self
+            .store
+            .packages
+            .iter()
+            .filter(|package| package.enabled)
+            .map(|package| (package.id, package.name.clone()))
+            .collect();
+        let mut changed = 0usize;
+        let mut failures = Vec::new();
+        for (id, name) in enabled {
+            match self.disable_package(id, game_dir) {
+                Ok(()) => changed += 1,
+                Err(error) => failures.push((name, error)),
+            }
+        }
+        BulkToggleResult { changed, failures }
     }
 
     fn remove_package(&mut self, id: u64) -> Result<(), String> {
@@ -2160,6 +2229,8 @@ enum ModAction {
     ImportLocal,
     Enable(u64),
     Disable(u64),
+    EnableAll,
+    DisableAll,
     Remove(u64),
     OpenFolder(u64),
     OpenLibrary,
@@ -2503,6 +2574,30 @@ impl ModManager {
                     }
                 }
             }
+            ModAction::EnableAll => {
+                if game_process_running() {
+                    self.notice = Some((
+                        "检测到星露谷或 SMAPI 正在运行。请先关闭游戏，再批量切换模组开关。"
+                            .to_owned(),
+                        theme::WARNING,
+                    ));
+                } else if let Some(library) = self.library.as_mut() {
+                    let result = library.enable_all_packages(game_dir);
+                    self.notice = Some(bulk_toggle_notice(&result, true));
+                }
+            }
+            ModAction::DisableAll => {
+                if game_process_running() {
+                    self.notice = Some((
+                        "检测到星露谷或 SMAPI 正在运行。请先关闭游戏，再批量切换模组开关。"
+                            .to_owned(),
+                        theme::WARNING,
+                    ));
+                } else if let Some(library) = self.library.as_mut() {
+                    let result = library.disable_all_packages(game_dir);
+                    self.notice = Some(bulk_toggle_notice(&result, false));
+                }
+            }
             ModAction::Remove(id) => {
                 if let Some(library) = self.library.as_mut() {
                     match library.remove_package(id) {
@@ -2688,6 +2783,64 @@ fn paint_mods_background(ui: &Ui, rect: Rect) {
         5.0,
         Color32::from_rgba_unmultiplied(108, 92, 238, 34),
     );
+}
+
+fn bulk_toggle_notice(result: &BulkToggleResult, enabling: bool) -> (String, Color32) {
+    let details = result
+        .failures
+        .iter()
+        .map(|(name, error)| format!("{name}：{error}"))
+        .collect::<Vec<_>>()
+        .join("；");
+    if enabling {
+        if result.failures.is_empty() {
+            if result.changed == 0 {
+                ("没有需要启用的模组。".to_owned(), theme::WARNING)
+            } else {
+                (
+                    format!(
+                        "已启用 {} 个模组。游戏 Mods 中只创建目录联接，文件和配置仍保留在模组库。",
+                        result.changed
+                    ),
+                    theme::SUCCESS,
+                )
+            }
+        } else if result.changed > 0 {
+            (
+                format!(
+                    "已启用 {} 个模组，{} 个未能启用：{details}",
+                    result.changed,
+                    result.failures.len()
+                ),
+                theme::WARNING,
+            )
+        } else {
+            (format!("未能启用任何模组：{details}"), theme::DANGER)
+        }
+    } else if result.failures.is_empty() {
+        if result.changed == 0 {
+            ("没有需要停用的模组。".to_owned(), theme::WARNING)
+        } else {
+            (
+                format!(
+                    "已停用 {} 个模组。模组程序和配置仍保留在模组库。",
+                    result.changed
+                ),
+                theme::SUCCESS,
+            )
+        }
+    } else if result.changed > 0 {
+        (
+            format!(
+                "已停用 {} 个模组，{} 个未能停用：{details}",
+                result.changed,
+                result.failures.len()
+            ),
+            theme::WARNING,
+        )
+    } else {
+        (format!("未能停用任何模组：{details}"), theme::DANGER)
+    }
 }
 
 fn status_line(ui: &mut Ui, text: &str, color: Color32) {
@@ -2888,6 +3041,13 @@ fn library_section(
     query: &mut String,
     action: &mut ModAction,
 ) {
+    let enabled_count = library
+        .store
+        .packages
+        .iter()
+        .filter(|package| package.enabled)
+        .count();
+    let disabled_count = library.store.packages.len().saturating_sub(enabled_count);
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("已导入的模组")
@@ -2899,6 +3059,24 @@ fn library_section(
                 .font(theme::regular(12.5))
                 .color(theme::TEXT_SECONDARY),
         );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if small_button(
+                ui,
+                Id::unique(MODS_DISABLE_ALL_BUTTON_ID),
+                "全部停用",
+                enabled_count > 0,
+            ) {
+                *action = ModAction::DisableAll;
+            }
+            if small_button(
+                ui,
+                Id::unique(MODS_ENABLE_ALL_BUTTON_ID),
+                "全部启用",
+                disabled_count > 0,
+            ) {
+                *action = ModAction::EnableAll;
+            }
+        });
     });
     if library.store.packages.is_empty() {
         ui.add_space(10.0);
@@ -4018,6 +4196,121 @@ mod tests {
     }
 
     #[test]
+    fn bulk_enable_handles_dependency_order_and_bulk_disable_preserves_files() {
+        let temp = TempDir::new("bulk-toggle");
+        let manager = temp.0.join("LMManager");
+        let downloads = manager.join("Downloads");
+        fs::create_dir_all(&downloads).expect("create downloads");
+        let core_manifest = manifest("Bulk Core", "Example.BulkCore", "1.0.0");
+        let middle_manifest = r#"{
+            "Name": "Bulk Middle",
+            "Author": "Test Author",
+            "Version": "1.0.0",
+            "UniqueID": "Example.BulkMiddle",
+            "EntryDll": "Middle.dll",
+            "Dependencies": [{"UniqueID": "Example.BulkCore"}]
+        }"#;
+        let top_manifest = r#"{
+            "Name": "Bulk Top",
+            "Author": "Test Author",
+            "Version": "1.0.0",
+            "UniqueID": "Example.BulkTop",
+            "EntryDll": "Top.dll",
+            "Dependencies": [{"UniqueID": "Example.BulkMiddle"}]
+        }"#;
+        let orphan_manifest = r#"{
+            "Name": "Bulk Orphan",
+            "Author": "Test Author",
+            "Version": "1.0.0",
+            "UniqueID": "Example.BulkOrphan",
+            "EntryDll": "Orphan.dll",
+            "Dependencies": [{"UniqueID": "Example.BulkMissing"}]
+        }"#;
+        write_archive(
+            &downloads.join("00-Orphan.zip"),
+            &[("Orphan/manifest.json", orphan_manifest)],
+        );
+        write_archive(
+            &downloads.join("01-Top.zip"),
+            &[("Top/manifest.json", top_manifest)],
+        );
+        write_archive(
+            &downloads.join("02-Middle.zip"),
+            &[("Middle/manifest.json", middle_manifest)],
+        );
+        write_archive(
+            &downloads.join("03-Core.zip"),
+            &[("Core/manifest.json", &core_manifest)],
+        );
+        let mut library = ModLibrary::load(&manager).expect("load library");
+        for archive in [
+            "00-Orphan.zip",
+            "01-Top.zip",
+            "02-Middle.zip",
+            "03-Core.zip",
+        ] {
+            library
+                .import_archive(&downloads.join(archive))
+                .expect("import bulk test archive");
+        }
+        let game = fake_game(&temp);
+        let result = library.enable_all_packages(&game);
+        assert_eq!(result.changed, 3);
+        assert_eq!(result.failures.len(), 1);
+        assert_eq!(result.failures[0].0, "Bulk Orphan");
+        assert!(result.failures[0].1.contains("Example.BulkMissing"));
+        for name in ["Bulk Core", "Bulk Middle", "Bulk Top"] {
+            assert!(
+                library
+                    .store
+                    .packages
+                    .iter()
+                    .find(|package| package.name == name)
+                    .is_some_and(|package| package.enabled),
+                "{name} should be enabled"
+            );
+        }
+        assert!(
+            library
+                .store
+                .packages
+                .iter()
+                .find(|package| package.name == "Bulk Orphan")
+                .is_some_and(|package| !package.enabled)
+        );
+        for link in ["Top", "Middle", "Core"] {
+            assert!(
+                is_directory_link(&game.join("Mods").join(link)),
+                "{link} link should exist"
+            );
+        }
+        let config = manager
+            .join("Mods")
+            .join("4")
+            .join("Core")
+            .join("config.json");
+        fs::write(&config, "{\"keep\":true}").expect("write generated config");
+
+        let result = library.disable_all_packages(&game);
+        assert_eq!(result.changed, 3);
+        assert!(result.failures.is_empty());
+        assert!(
+            library
+                .store
+                .packages
+                .iter()
+                .all(|package| !package.enabled)
+        );
+        for link in ["Top", "Middle", "Core"] {
+            assert!(!game.join("Mods").join(link).exists());
+        }
+        assert!(config.is_file(), "bulk disable must keep library files");
+        let again = library.disable_all_packages(&game);
+        assert_eq!(again.changed, 0);
+        assert!(again.failures.is_empty());
+    }
+
+    #[test]
     fn enabling_reports_required_dependency_missing_from_the_library() {
         let temp = TempDir::new("missing-dependency");
         let manager = temp.0.join("LMManager");
@@ -4597,7 +4890,8 @@ mod tests {
             );
         }
         assert!(!texts.iter().any(|text| {
-            text.contains("已启用") || text.contains("未启用") || text.contains("停用")
+            !matches!(text.as_str(), "全部启用" | "全部停用")
+                && (text.contains("已启用") || text.contains("未启用") || text.contains("停用"))
         }));
         assert!(!texts.iter().any(|text| {
             text.contains("待导入的下载")
@@ -4701,6 +4995,67 @@ mod tests {
             "unexpected import error: {texts:#?}"
         );
         assert_eq!(manager.package_count().expect("package count"), 1);
+    }
+
+    #[test]
+    fn manage_page_bulk_buttons_enable_and_disable_every_mod() {
+        let (temp, manager_root) = two_package_library("manage-bulk");
+        let game = fake_game(&temp);
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut manager = ModManager::from_root(manager_root);
+        let _ = run_mods_frame(&ctx, &mut manager, &game);
+        let enable_all = ctx
+            .read_response(Id::unique(MODS_ENABLE_ALL_BUTTON_ID))
+            .expect("enable all button")
+            .rect;
+        assert!(enable_all.is_positive());
+        assert!(
+            ctx.read_response(Id::unique(MODS_DISABLE_ALL_BUTTON_ID))
+                .is_some()
+        );
+
+        click_mods_at(&ctx, &mut manager, &game, enable_all.center(), 1.0);
+        let texts = run_mods_frame_events(&ctx, &mut manager, &game, Vec::new(), 1.5);
+        assert!(
+            texts.iter().any(|text| text.contains("已启用 2 个模组")),
+            "unexpected bulk enable feedback: {texts:#?}"
+        );
+        assert!(
+            manager
+                .library
+                .as_ref()
+                .expect("library")
+                .store
+                .packages
+                .iter()
+                .all(|package| package.enabled)
+        );
+        assert!(is_directory_link(&game.join("Mods").join("DemoMod")));
+        assert!(is_directory_link(&game.join("Mods").join("SecondMod")));
+
+        let disable_all = ctx
+            .read_response(Id::unique(MODS_DISABLE_ALL_BUTTON_ID))
+            .expect("disable all button after enabling")
+            .rect;
+        click_mods_at(&ctx, &mut manager, &game, disable_all.center(), 2.0);
+        let texts = run_mods_frame_events(&ctx, &mut manager, &game, Vec::new(), 2.5);
+        assert!(
+            texts.iter().any(|text| text.contains("已停用 2 个模组")),
+            "unexpected bulk disable feedback: {texts:#?}"
+        );
+        assert!(
+            manager
+                .library
+                .as_ref()
+                .expect("library")
+                .store
+                .packages
+                .iter()
+                .all(|package| !package.enabled)
+        );
+        assert!(!game.join("Mods").join("DemoMod").exists());
+        assert!(!game.join("Mods").join("SecondMod").exists());
     }
 
     #[test]

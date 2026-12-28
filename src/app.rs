@@ -25,7 +25,7 @@ const SAVE_BUTTON_ID: &str = "settings_save_button";
 const REDETECT_BUTTON_ID: &str = "settings_redetect_button";
 const SMAPI_INSTALL_BUTTON_ID: &str = "settings_smapi_install_button";
 const MANAGE_GO_SETTINGS_BUTTON_ID: &str = "manage_go_settings_button";
-const SETTINGS_OPEN_GAME_FOLDER_ID: &str = "settings_open_game_folder";
+const SETTINGS_OPEN_GAME_FOLDER_BUTTON_ID: &str = "settings_open_game_folder_button";
 
 const SIDEBAR_GUTTER: f32 = 24.0;
 const BRAND_LOGO_SIZE: f32 = 44.0;
@@ -1249,51 +1249,32 @@ impl LmmApp {
                                 ))
                                 .corner_radius(CornerRadius::same(12))
                                 .inner_margin(Margin::symmetric(14, 11));
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                let folder_enabled = open_game_folder.is_some();
-                                let folder_tip = if folder_enabled {
-                                    "打开星露谷游戏文件夹"
-                                } else {
-                                    "尚未设置有效的星露谷路径"
-                                };
-                                if mods::folder_shortcut_button(
-                                    ui,
-                                    Id::unique(SETTINGS_OPEN_GAME_FOLDER_ID),
-                                    folder_enabled,
-                                    folder_tip,
-                                ) {
-                                    action = SettingsAction::OpenFolder;
+                            input_frame.show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let response = ui.add(
+                                    TextEdit::singleline(&mut self.path_input)
+                                        .id(input_id)
+                                        .frame(Frame::NONE)
+                                        .font(theme::regular(15.0))
+                                        .text_color(theme::TEXT_PRIMARY)
+                                        .hint_text(
+                                            RichText::new("输入星露谷游戏根目录")
+                                                .font(theme::regular(15.0))
+                                                .color(theme::TEXT_MUTED),
+                                        )
+                                        .margin(Margin::ZERO)
+                                        .desired_width(f32::INFINITY)
+                                        .align(Align2::LEFT_CENTER)
+                                        .char_limit(2048),
+                                );
+                                if response.changed() {
+                                    self.notice = None;
                                 }
-                                input_frame.show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    let response = ui.add(
-                                        TextEdit::singleline(&mut self.path_input)
-                                            .id(input_id)
-                                            .frame(Frame::NONE)
-                                            .font(theme::regular(15.0))
-                                            .text_color(theme::TEXT_PRIMARY)
-                                            .hint_text(
-                                                RichText::new("输入星露谷游戏根目录")
-                                                    .font(theme::regular(15.0))
-                                                    .color(theme::TEXT_MUTED),
-                                            )
-                                            .margin(Margin::ZERO)
-                                            .desired_width(f32::INFINITY)
-                                            .align(Align2::LEFT_CENTER)
-                                            .char_limit(2048),
-                                    );
-                                    if response.changed() {
-                                        self.notice = None;
-                                    }
-                                    let enter_pressed =
-                                        ui.input(|input| input.key_pressed(Key::Enter));
-                                    if enter_pressed
-                                        && (response.has_focus() || response.lost_focus())
-                                    {
-                                        action = SettingsAction::Save;
-                                    }
-                                });
+                                let enter_pressed = ui.input(|input| input.key_pressed(Key::Enter));
+                                if enter_pressed && (response.has_focus() || response.lost_focus())
+                                {
+                                    action = SettingsAction::Save;
+                                }
                             });
 
                             ui.add_space(9.0);
@@ -1323,6 +1304,15 @@ impl LmmApp {
                                         self.installer.is_none(),
                                     ) {
                                         action = SettingsAction::Redetect;
+                                    }
+                                    if action_button(
+                                        ui,
+                                        Id::unique(SETTINGS_OPEN_GAME_FOLDER_BUTTON_ID),
+                                        "打开游戏文件夹",
+                                        ButtonKind::Secondary,
+                                        open_game_folder.is_some(),
+                                    ) {
+                                        action = SettingsAction::OpenFolder;
                                     }
                                 },
                             );
@@ -2253,6 +2243,7 @@ mod tests {
             "SMAPI 与游戏版本",
             "未检测到 SMAPI，安装后即可使用。",
             "安装 SMAPI",
+            "打开游戏文件夹",
             auto_path.as_str(),
         ] {
             assert!(
@@ -2265,7 +2256,7 @@ mod tests {
         assert!(ctx.read_response(Id::unique(SAVE_BUTTON_ID)).is_some());
         assert!(ctx.read_response(Id::unique(REDETECT_BUTTON_ID)).is_some());
         assert!(
-            ctx.read_response(Id::unique(SETTINGS_OPEN_GAME_FOLDER_ID))
+            ctx.read_response(Id::unique(SETTINGS_OPEN_GAME_FOLDER_BUTTON_ID))
                 .is_some()
         );
         assert!(

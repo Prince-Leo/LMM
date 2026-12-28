@@ -85,6 +85,8 @@ struct ModPackage {
     version: String,
     author: String,
     source_archive: String,
+    #[serde(default)]
+    previous_source_archives: Vec<String>,
     components: Vec<ModComponent>,
     #[serde(default)]
     enabled: bool,
@@ -147,6 +149,8 @@ struct BackupPackage {
     #[serde(default)]
     source_archive: String,
     #[serde(default)]
+    previous_source_archives: Vec<String>,
+    #[serde(default)]
     components: Vec<ModComponent>,
 }
 
@@ -181,6 +185,14 @@ pub(crate) struct BackupImportReport {
     pub(crate) imported: usize,
     pub(crate) skipped: usize,
     pub(crate) conflicts: Vec<BackupConflict>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImportOutcome {
+    name: String,
+    version: String,
+    updated: bool,
+    warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -458,7 +470,7 @@ impl ModLibrary {
                 .store
                 .packages
                 .iter()
-                .any(|package| package.source_archive.eq_ignore_ascii_case(&file_name))
+                .any(|package| package_has_source_archive(package, &file_name))
             {
                 continue;
             }
@@ -477,7 +489,7 @@ impl ModLibrary {
         Ok(archives)
     }
 
-    fn import_archive(&mut self, archive_path: &Path) -> Result<String, String> {
+    fn import_archive(&mut self, archive_path: &Path) -> Result<ImportOutcome, String> {
         let archive_path = fs::canonicalize(archive_path)
             .map_err(|error| format!("无法找到模组压缩包：{error}"))?;
         if !archive_path.is_file() {
@@ -492,7 +504,7 @@ impl ModLibrary {
             .store
             .packages
             .iter()
-            .any(|package| package.source_archive.eq_ignore_ascii_case(&source_archive))
+            .any(|package| package_has_source_archive(package, &source_archive))
         {
             return Err(format!("“{source_archive}”已经导入模组库。"));
         }
@@ -506,71 +518,177 @@ impl ModLibrary {
         let staging = self
             .library_dir
             .join(format!(".import-{id}-{}", next_nonce()));
-        let final_dir = self.library_dir.join(id.to_string());
-
-        let imported = (|| -> Result<ModPackage, String> {
-            fs::create_dir_all(&staging)
-                .map_err(|error| format!("无法创建导入临时目录：{error}"))?;
-            extract_mod_archive(&archive_path, &staging)?;
-            let discovered = discover_components(&staging)?;
-            if discovered.is_empty() {
-                return Err("压缩包中没有找到 manifest.json，可能不是 SMAPI 模组包。".to_owned());
-            }
-            let mut archive_ids = HashSet::new();
-            for component in &discovered {
-                let normalized = component.manifest.unique_id.to_ascii_lowercase();
-                if !archive_ids.insert(normalized) {
-                    return Err(format!(
-                        "压缩包中重复出现 UniqueID“{}”。",
-                        component.manifest.unique_id
-                    ));
-                }
-                if self.store.packages.iter().any(|package| {
-                    package.components.iter().any(|existing| {
-                        existing
-                            .unique_id
-                            .eq_ignore_ascii_case(&component.manifest.unique_id)
-                    })
-                }) {
-                    return Err(format!(
-                        "模组库中已经存在 UniqueID“{}”。",
-                        component.manifest.unique_id
-                    ));
-                }
-            }
-            let primary_index = discovered
+        let result = (|| -> Result<ImportOutcome, String> {
+            let mut package = build_import_package(&archive_path, &staging, id, &source_archive)?;
+            let archive_ids: HashSet<String> = package
+                .components
                 .iter()
-                .position(|component| !component.manifest.entry_dll.trim().is_empty())
-                .unwrap_or(0);
-            let components: Vec<ModComponent> = discovered
-                .into_iter()
-                .map(|component| {
-                    let nexus_mod_id =
-                        nexus_mod_id_from_update_keys(&component.manifest.update_keys);
-                    let required_dependencies = required_dependency_ids(&component.manifest);
-                    ModComponent {
-                        relative_dir: component.relative_dir,
-                        name: component.manifest.name,
-                        version: component.manifest.version,
-                        author: component.manifest.author,
-                        unique_id: component.manifest.unique_id,
-                        link_name: None,
-                        nexus_mod_id,
-                        required_dependencies,
-                    }
-                })
+                .map(|component| component.unique_id.to_ascii_lowercase())
                 .collect();
-            let first = &components[primary_index];
-            let package = ModPackage {
-                id,
-                name: first.name.clone(),
-                version: first.version.clone(),
-                author: first.author.clone(),
-                source_archive: source_archive.clone(),
-                components,
-                enabled: false,
-                deployed_mods_dir: None,
-            };
+            let matching_indices: Vec<usize> = self
+                .store
+                .packages
+                .iter()
+                .enumerate()
+                .filter(|(_, existing)| {
+                    existing.components.iter().any(|component| {
+                        archive_ids.contains(&component.unique_id.to_ascii_lowercase())
+                    })
+                })
+                .map(|(index, _)| index)
+                .collect();
+
+            if !matching_indices.is_empty() {
+                let same_components = matching_indices.len() == 1
+                    && self.store.packages[matching_indices[0]].components.len()
+                        == package.components.len()
+                    && self.store.packages[matching_indices[0]]
+                        .components
+                        .iter()
+                        .all(|component| {
+                            archive_ids.contains(&component.unique_id.to_ascii_lowercase())
+                        });
+                if !same_components {
+                    let error = if matching_indices.len() == 1 {
+                        let existing = &self.store.packages[matching_indices[0]];
+                        format!(
+                            "压缩包与模组库中的“{}”只有部分 UniqueID 相同，无法安全地作为更新导入。请先关闭并移除旧版本，再导入新压缩包。",
+                            existing.name
+                        )
+                    } else {
+                        "压缩包包含多个已安装模组包的 UniqueID，无法作为单个更新导入。请先关闭并移除相关旧版本，再导入新压缩包。".to_owned()
+                    };
+                    return Err(error);
+                }
+
+                let index = matching_indices[0];
+                let old_package = self.store.packages[index].clone();
+                match compare_installed_with_nexus(&old_package.version, &package.version) {
+                    VersionComparison::NexusNewer => {}
+                    VersionComparison::Same => {
+                        return Err(format!(
+                            "模组库中已存在“{}”的相同版本 {}。如需重新安装，请先在管理页关闭并移除旧版本。",
+                            old_package.name, package.version
+                        ));
+                    }
+                    VersionComparison::LocalNewer => {
+                        return Err(format!(
+                            "新压缩包版本 {} 低于已安装版本 {}，已取消更新。请先移除旧版本，或导入较新的模组包。",
+                            package.version, old_package.version
+                        ));
+                    }
+                    VersionComparison::Unknown => {
+                        return Err(format!(
+                            "无法比较已安装版本 {} 与新压缩包版本 {}，已取消自动更新。请确认版本号，或先关闭并移除旧版本后再导入。",
+                            old_package.version, package.version
+                        ));
+                    }
+                }
+                if game_process_running() {
+                    return Err(
+                        "检测到星露谷或 SMAPI 正在运行。请先关闭游戏，再导入模组更新。".to_owned(),
+                    );
+                }
+
+                let mut layout_changed = false;
+                for old_component in &old_package.components {
+                    let Some(new_component) = package.components.iter_mut().find(|component| {
+                        component
+                            .unique_id
+                            .eq_ignore_ascii_case(&old_component.unique_id)
+                    }) else {
+                        return Err(format!(
+                            "新压缩包缺少旧版本组件“{}”，无法自动更新。",
+                            old_component.name
+                        ));
+                    };
+                    if new_component.relative_dir != old_component.relative_dir {
+                        layout_changed = true;
+                    }
+                    new_component.link_name = old_component.link_name.clone();
+                }
+                if layout_changed && old_package.enabled {
+                    return Err(format!(
+                        "“{}”的新版本更改了组件目录结构。请先在管理页关闭该模组的开关，再重新导入更新。",
+                        old_package.name
+                    ));
+                }
+
+                let mut previous = old_package.previous_source_archives.clone();
+                if !old_package.source_archive.trim().is_empty()
+                    && !old_package
+                        .source_archive
+                        .eq_ignore_ascii_case(&source_archive)
+                    && !previous
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(&old_package.source_archive))
+                {
+                    previous.push(old_package.source_archive.clone());
+                }
+                package.id = old_package.id;
+                package.enabled = old_package.enabled;
+                package.deployed_mods_dir = old_package.deployed_mods_dir.clone();
+                package.previous_source_archives = previous;
+
+                preserve_update_user_files(&self.library_dir, &old_package, &staging, &package)
+                    .map_err(|error| format!("无法保留已有配置或中文译文，已取消更新：{error}"))?;
+
+                let final_dir = self.library_dir.join(old_package.id.to_string());
+                if !final_dir.is_dir() {
+                    return Err(format!(
+                        "模组库中缺少旧版本的目录 {}，无法替换。请先移除旧版本后再导入。",
+                        final_dir.display()
+                    ));
+                }
+                let backup_dir = self.library_dir.join(format!(
+                    ".lmm-update-{}-{}",
+                    old_package.id,
+                    next_nonce()
+                ));
+                fs::rename(&final_dir, &backup_dir)
+                    .map_err(|error| format!("无法备份旧版本目录，已取消更新：{error}"))?;
+                if let Err(error) = fs::rename(&staging, &final_dir) {
+                    let rollback = fs::rename(&backup_dir, &final_dir);
+                    if rollback.is_ok() {
+                        return Err(format!("无法把更新移入模组库，已恢复旧版本：{error}"));
+                    }
+                    return Err(format!(
+                        "无法把更新移入模组库：{error}；旧版本临时备份位于 {}，未能自动恢复，请手动处理。",
+                        backup_dir.display()
+                    ));
+                }
+
+                let mut new_store = self.store.clone();
+                new_store.packages[index] = package.clone();
+                if let Err(error) = self.save_store(&new_store) {
+                    let _ = fs::remove_dir_all(&final_dir);
+                    let rollback = fs::rename(&backup_dir, &final_dir);
+                    if rollback.is_ok() {
+                        return Err(format!("保存模组库记录失败，已恢复旧版本：{error}"));
+                    }
+                    return Err(format!(
+                        "保存模组库记录失败：{error}；旧版本临时备份位于 {}，未能自动恢复，请手动处理。",
+                        backup_dir.display()
+                    ));
+                }
+                self.store = new_store;
+                let warning = if let Err(error) = fs::remove_dir_all(&backup_dir) {
+                    Some(format!(
+                        "旧版本临时备份未能清理（{}）：{error}",
+                        backup_dir.display()
+                    ))
+                } else {
+                    None
+                };
+                return Ok(ImportOutcome {
+                    name: package.name,
+                    version: package.version,
+                    updated: true,
+                    warning,
+                });
+            }
+
+            let final_dir = self.library_dir.join(package.id.to_string());
             if final_dir.exists() {
                 return Err(format!(
                     "模组库目录 {} 已存在，已取消导入。",
@@ -579,25 +697,25 @@ impl ModLibrary {
             }
             fs::rename(&staging, &final_dir)
                 .map_err(|error| format!("无法把导入结果移入模组库：{error}"))?;
-            Ok(package)
-        })();
-
-        let package = match imported {
-            Ok(package) => package,
-            Err(error) => {
-                let _ = fs::remove_dir_all(&staging);
+            let mut new_store = self.store.clone();
+            new_store.packages.push(package.clone());
+            new_store.next_id = package.id.saturating_add(1);
+            if let Err(error) = self.save_store(&new_store) {
+                let _ = fs::remove_dir_all(&final_dir);
                 return Err(error);
             }
-        };
-        let mut new_store = self.store.clone();
-        new_store.packages.push(package.clone());
-        new_store.next_id = id.saturating_add(1);
-        if let Err(error) = self.save_store(&new_store) {
-            let _ = fs::remove_dir_all(&final_dir);
-            return Err(error);
+            self.store = new_store;
+            Ok(ImportOutcome {
+                name: package.name,
+                version: package.version,
+                updated: false,
+                warning: None,
+            })
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&staging);
         }
-        self.store = new_store;
-        Ok(package.name)
+        result
     }
 
     fn validate_dependencies(&self, target: &ModPackage) -> Result<(), String> {
@@ -957,6 +1075,157 @@ impl ModLibrary {
     }
 }
 
+fn build_import_package(
+    archive_path: &Path,
+    staging: &Path,
+    id: u64,
+    source_archive: &str,
+) -> Result<ModPackage, String> {
+    fs::create_dir_all(staging).map_err(|error| format!("无法创建导入临时目录：{error}"))?;
+    extract_mod_archive(archive_path, staging)?;
+    let discovered = discover_components(staging)?;
+    if discovered.is_empty() {
+        return Err("压缩包中没有找到 manifest.json，可能不是 SMAPI 模组包。".to_owned());
+    }
+    let mut archive_ids = HashSet::new();
+    for component in &discovered {
+        let normalized = component.manifest.unique_id.to_ascii_lowercase();
+        if !archive_ids.insert(normalized) {
+            return Err(format!(
+                "压缩包中重复出现 UniqueID“{}”。",
+                component.manifest.unique_id
+            ));
+        }
+    }
+    let primary_index = discovered
+        .iter()
+        .position(|component| !component.manifest.entry_dll.trim().is_empty())
+        .unwrap_or(0);
+    let components: Vec<ModComponent> = discovered
+        .into_iter()
+        .map(|component| {
+            let nexus_mod_id = nexus_mod_id_from_update_keys(&component.manifest.update_keys);
+            let required_dependencies = required_dependency_ids(&component.manifest);
+            ModComponent {
+                relative_dir: component.relative_dir,
+                name: component.manifest.name,
+                version: component.manifest.version,
+                author: component.manifest.author,
+                unique_id: component.manifest.unique_id,
+                link_name: None,
+                nexus_mod_id,
+                required_dependencies,
+            }
+        })
+        .collect();
+    let first = &components[primary_index];
+    Ok(ModPackage {
+        id,
+        name: first.name.clone(),
+        version: first.version.clone(),
+        author: first.author.clone(),
+        source_archive: source_archive.to_owned(),
+        previous_source_archives: Vec::new(),
+        components,
+        enabled: false,
+        deployed_mods_dir: None,
+    })
+}
+
+fn package_has_source_archive(package: &ModPackage, file_name: &str) -> bool {
+    package.source_archive.eq_ignore_ascii_case(file_name)
+        || package
+            .previous_source_archives
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(file_name))
+}
+
+fn preserve_update_user_files(
+    library_dir: &Path,
+    old_package: &ModPackage,
+    new_package_dir: &Path,
+    new_package: &ModPackage,
+) -> Result<(), String> {
+    let old_package_dir = library_dir.join(old_package.id.to_string());
+    for old_component in &old_package.components {
+        let Some(new_component) = new_package.components.iter().find(|component| {
+            component
+                .unique_id
+                .eq_ignore_ascii_case(&old_component.unique_id)
+        }) else {
+            continue;
+        };
+        let old_component_dir = component_path_in(&old_package_dir, old_component);
+        if !old_component_dir.is_dir() {
+            continue;
+        }
+        let new_component_dir = component_path_in(new_package_dir, new_component);
+        copy_update_user_files(&old_component_dir, &new_component_dir, &PathBuf::new())?;
+    }
+    Ok(())
+}
+
+fn copy_update_user_files(old_root: &Path, new_root: &Path, relative: &Path) -> Result<(), String> {
+    let directory = old_root.join(relative);
+    let entries = fs::read_dir(&directory)
+        .map_err(|error| format!("无法读取旧版本目录 {}：{error}", directory.display()))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|error| format!("无法读取旧版本目录 {}：{error}", directory.display()))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("无法检查旧版本文件 {}：{error}", entry.path().display()))?;
+        let name = entry.file_name();
+        let child_relative = relative.join(&name);
+        if file_type.is_dir() {
+            copy_update_user_files(old_root, new_root, &child_relative)?;
+        } else if file_type.is_file() && should_preserve_update_file(&child_relative) {
+            let source = old_root.join(&child_relative);
+            let target = new_root.join(&child_relative);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|error| {
+                    format!("无法创建更新后的配置目录 {}：{error}", parent.display())
+                })?;
+            }
+            fs::copy(&source, &target).map_err(|error| {
+                format!("无法保留已有配置或中文译文 {}：{error}", source.display())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn should_preserve_update_file(relative: &Path) -> bool {
+    let parts: Vec<String> = relative
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if parts
+        .last()
+        .is_some_and(|name| name.eq_ignore_ascii_case("config.json"))
+    {
+        return true;
+    }
+    for (index, part) in parts.iter().enumerate() {
+        if !part.eq_ignore_ascii_case("i18n") {
+            continue;
+        }
+        let Some(next) = parts.get(index + 1) else {
+            continue;
+        };
+        if parts.len() == index + 2 && next.eq_ignore_ascii_case("zh.json") {
+            return true;
+        }
+        if parts.len() > index + 2 && next.eq_ignore_ascii_case("zh") {
+            return true;
+        }
+    }
+    false
+}
+
 fn next_nonce() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1048,6 +1317,7 @@ fn backup_package_from(package: &ModPackage) -> BackupPackage {
         version: package.version.clone(),
         author: package.author.clone(),
         source_archive: package.source_archive.clone(),
+        previous_source_archives: package.previous_source_archives.clone(),
         components: package.components.clone(),
     }
 }
@@ -1372,6 +1642,7 @@ fn validate_backup_packages(
                 package.author.trim().to_owned()
             },
             source_archive,
+            previous_source_archives: package.previous_source_archives.clone(),
             components,
         });
     }
@@ -1484,6 +1755,7 @@ pub(crate) fn import_library_backup(
                 version: package.version,
                 author: package.author,
                 source_archive: package.source_archive,
+                previous_source_archives: package.previous_source_archives,
                 components: package.components,
                 enabled: false,
                 deployed_mods_dir: None,
@@ -1785,8 +2057,12 @@ fn component_directory(
     component: &ModComponent,
 ) -> PathBuf {
     let package_dir = library_dir.join(package.id.to_string());
+    component_path_in(&package_dir, component)
+}
+
+fn component_path_in(package_dir: &Path, component: &ModComponent) -> PathBuf {
     if component.relative_dir.is_empty() {
-        package_dir
+        package_dir.to_path_buf()
     } else {
         package_dir.join(&component.relative_dir)
     }
@@ -2845,7 +3121,7 @@ impl ModManager {
             return Err(error);
         }
         let result = match self.library.as_mut() {
-            Some(library) => library.import_archive(path),
+            Some(library) => library.import_archive(path).map(|outcome| outcome.name),
             None => Err("模组库尚未加载。".to_owned()),
         };
         match &result {
@@ -2869,13 +3145,22 @@ impl ModManager {
     fn import_paths_summary(&mut self, paths: &[PathBuf], all: bool) -> (String, Color32) {
         let mut imported = 0usize;
         let mut imported_names = Vec::new();
+        let mut updated = Vec::new();
+        let mut warnings = Vec::new();
         let mut failures = Vec::new();
         if let Some(library) = self.library.as_mut() {
             for path in paths {
                 match library.import_archive(path) {
-                    Ok(name) => {
+                    Ok(outcome) => {
                         imported += 1;
-                        imported_names.push(name);
+                        if let Some(warning) = outcome.warning.clone() {
+                            warnings.push(warning);
+                        }
+                        if outcome.updated {
+                            updated.push(outcome);
+                        } else {
+                            imported_names.push(outcome.name);
+                        }
                     }
                     Err(error) => {
                         let label = path
@@ -2887,9 +3172,42 @@ impl ModManager {
                 }
             }
         }
-        let result = if failures.is_empty() {
+        let (mut text, mut color) = if failures.is_empty() {
             if imported == 0 {
                 ("没有可导入的模组压缩包。".to_owned(), theme::WARNING)
+            } else if !updated.is_empty() && all {
+                if updated.len() == imported {
+                    (
+                        format!("已把 {imported} 个模组更新到新版本，配置与开关状态已保留。"),
+                        theme::SUCCESS,
+                    )
+                } else {
+                    (
+                        format!(
+                            "已导入 {imported} 个模组包，其中 {} 个已更新，配置与开关状态已保留。",
+                            updated.len()
+                        ),
+                        theme::SUCCESS,
+                    )
+                }
+            } else if !updated.is_empty() {
+                if updated.len() == imported && imported == 1 {
+                    (
+                        format!(
+                            "已把“{}”更新到 {}，配置与开关状态已保留。",
+                            updated[0].name, updated[0].version
+                        ),
+                        theme::SUCCESS,
+                    )
+                } else {
+                    (
+                        format!(
+                            "已导入 {imported} 个模组包，其中 {} 个已更新，配置与开关状态已保留。",
+                            updated.len()
+                        ),
+                        theme::SUCCESS,
+                    )
+                }
             } else if all {
                 (
                     format!("已把 {imported} 个模组包导入模组库。"),
@@ -2903,20 +3221,35 @@ impl ModManager {
             }
         } else {
             let summary = if imported > 0 {
-                format!(
-                    "已导入 {imported} 个，{} 个失败：{}",
-                    failures.len(),
-                    failures.join("；")
-                )
+                if updated.is_empty() {
+                    format!(
+                        "已导入 {imported} 个，{} 个失败：{}",
+                        failures.len(),
+                        failures.join("；")
+                    )
+                } else {
+                    format!(
+                        "已导入或更新 {imported} 个，{} 个失败：{}",
+                        failures.len(),
+                        failures.join("；")
+                    )
+                }
             } else {
                 format!("导入失败：{}", failures.join("；"))
             };
             (summary, theme::DANGER)
         };
+        if !warnings.is_empty() {
+            text.push('；');
+            text.push_str(&warnings.join("；"));
+            if color == theme::SUCCESS {
+                color = theme::WARNING;
+            }
+        }
         if imported > 0 {
             self.clear_update_check();
         }
-        result
+        (text, color)
     }
 }
 
@@ -4666,10 +4999,9 @@ mod tests {
     fn enable_disable_preserves_generated_config_in_the_library() {
         let (temp, manager, archive, mut library) = demo_library("config-lifecycle");
         assert_eq!(library.pending_archives().expect("scan downloads").len(), 1);
-        assert_eq!(
-            library.import_archive(&archive).expect("import archive"),
-            "Demo Mod"
-        );
+        let outcome = library.import_archive(&archive).expect("import archive");
+        assert_eq!(outcome.name, "Demo Mod");
+        assert!(!outcome.updated);
         assert!(
             library
                 .pending_archives()
@@ -4753,6 +5085,304 @@ mod tests {
         );
         assert!(!is_directory_link(&existing));
         assert!(!library.store.packages[0].enabled);
+    }
+
+    #[test]
+    fn update_import_replaces_package_and_preserves_config_switch_and_translations() {
+        let temp = TempDir::new("update-import");
+        let manager = temp.0.join("LMManager");
+        let downloads = manager.join("Downloads");
+        fs::create_dir_all(&downloads).expect("create downloads");
+        let old_manifest = manifest("Demo Mod", "Example.DemoMod", "1.0.0");
+        let old_archive = downloads.join("Demo Mod-1.0.0.zip");
+        write_archive(
+            &old_archive,
+            &[
+                ("DemoMod/manifest.json", old_manifest.as_str()),
+                ("DemoMod/Mod.dll", "old dll"),
+                ("DemoMod/config.json", r#"{"shipped":"old"}"#),
+                ("DemoMod/i18n/default.json", r#"{"old":true}"#),
+                ("DemoMod/i18n/zh.json", r#"{"official":"old"}"#),
+                ("DemoMod/obsolete.txt", "remove me"),
+            ],
+        );
+        let mut library = ModLibrary::load(&manager).expect("load library");
+        let outcome = library.import_archive(&old_archive).expect("import old");
+        assert!(!outcome.updated);
+        let component_dir = manager.join("Mods").join("1").join("DemoMod");
+        fs::write(
+            component_dir.join("config.json"),
+            r#"{"keep":true,"volume":0.7}"#,
+        )
+        .expect("seed config");
+        fs::write(
+            component_dir.join("i18n").join("zh.json"),
+            r#"{"generated":"保留"}"#,
+        )
+        .expect("seed translation");
+        fs::create_dir_all(component_dir.join("i18n").join("zh")).expect("create zh dir");
+        fs::write(
+            component_dir.join("i18n").join("zh").join("extra.json"),
+            r#"{"kept":true}"#,
+        )
+        .expect("seed language directory translation");
+        let game = fake_game(&temp);
+        library
+            .enable_package(1, &game)
+            .expect("enable old package");
+        let link = game.join("Mods").join("DemoMod");
+        assert!(is_directory_link(&link));
+
+        let new_manifest = manifest("Demo Mod", "Example.DemoMod", "1.1.0");
+        let new_archive = downloads.join("Demo Mod-1.1.0.zip");
+        write_archive(
+            &new_archive,
+            &[
+                ("DemoMod/manifest.json", new_manifest.as_str()),
+                ("DemoMod/Mod.dll", "new dll"),
+                ("DemoMod/config.json", r#"{"shipped":"new"}"#),
+                ("DemoMod/i18n/default.json", r#"{"new":true}"#),
+                ("DemoMod/i18n/zh.json", r#"{"official":"new"}"#),
+                ("DemoMod/newfile.txt", "new file"),
+            ],
+        );
+
+        let outcome = library
+            .import_archive(&new_archive)
+            .expect("update existing package");
+        assert!(outcome.updated);
+        assert_eq!(outcome.name, "Demo Mod");
+        assert_eq!(outcome.version, "1.1.0");
+        assert!(outcome.warning.is_none());
+        assert_eq!(library.store.packages.len(), 1);
+        let package = &library.store.packages[0];
+        assert_eq!(package.id, 1);
+        assert_eq!(package.version, "1.1.0");
+        assert!(package.enabled);
+        assert_eq!(package.source_archive, "Demo Mod-1.1.0.zip");
+        assert_eq!(package.previous_source_archives, ["Demo Mod-1.0.0.zip"]);
+        assert_eq!(package.components[0].relative_dir, "DemoMod");
+        assert_eq!(package.components[0].link_name.as_deref(), Some("DemoMod"));
+        assert!(package.deployed_mods_dir.is_some());
+
+        assert_eq!(
+            fs::read_to_string(component_dir.join("Mod.dll")).expect("new dll"),
+            "new dll"
+        );
+        assert_eq!(
+            fs::read_to_string(component_dir.join("config.json")).expect("preserved config"),
+            r#"{"keep":true,"volume":0.7}"#
+        );
+        assert_eq!(
+            fs::read_to_string(component_dir.join("i18n").join("zh.json"))
+                .expect("preserved generated translation"),
+            r#"{"generated":"保留"}"#
+        );
+        assert_eq!(
+            fs::read_to_string(component_dir.join("i18n").join("zh").join("extra.json"))
+                .expect("preserved translation directory"),
+            r#"{"kept":true}"#
+        );
+        assert_eq!(
+            fs::read_to_string(component_dir.join("i18n").join("default.json"))
+                .expect("new default translation"),
+            r#"{"new":true}"#
+        );
+        assert_eq!(
+            fs::read_to_string(component_dir.join("newfile.txt")).expect("new file"),
+            "new file"
+        );
+        assert!(!component_dir.join("obsolete.txt").exists());
+
+        assert!(is_directory_link(&link));
+        assert_eq!(
+            fs::read_to_string(link.join("Mod.dll")).expect("linked new dll"),
+            "new dll"
+        );
+        assert_eq!(
+            fs::read_to_string(link.join("config.json")).expect("linked config"),
+            r#"{"keep":true,"volume":0.7}"#
+        );
+        assert!(
+            library
+                .pending_archives()
+                .expect("scan downloads")
+                .is_empty()
+        );
+        let duplicate = library
+            .import_archive(&old_archive)
+            .expect_err("old archive remains marked as imported");
+        assert!(duplicate.contains("已经导入模组库"));
+        let directories: Vec<String> = fs::read_dir(manager.join("Mods"))
+            .expect("read library")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(directories, ["1"]);
+    }
+
+    #[test]
+    fn update_import_rejects_older_and_same_versions_without_changes() {
+        let temp = TempDir::new("update-version-guard");
+        let manager = temp.0.join("LMManager");
+        let downloads = manager.join("Downloads");
+        fs::create_dir_all(&downloads).expect("create downloads");
+        let current_manifest = manifest("Demo Mod", "Example.DemoMod", "2.0.0");
+        let current_archive = downloads.join("Demo Mod-2.0.0.zip");
+        write_archive(
+            &current_archive,
+            &[
+                ("DemoMod/manifest.json", current_manifest.as_str()),
+                ("DemoMod/Mod.dll", "current dll"),
+            ],
+        );
+        let mut library = ModLibrary::load(&manager).expect("load library");
+        library
+            .import_archive(&current_archive)
+            .expect("import current version");
+        let component_dir = manager.join("Mods").join("1").join("DemoMod");
+        fs::write(component_dir.join("config.json"), r#"{"keep":true}"#).expect("seed config");
+
+        let older_manifest = manifest("Demo Mod", "Example.DemoMod", "1.0.0");
+        let older_archive = downloads.join("Demo Mod-1.0.0.zip");
+        write_archive(
+            &older_archive,
+            &[
+                ("DemoMod/manifest.json", older_manifest.as_str()),
+                ("DemoMod/Mod.dll", "older dll"),
+            ],
+        );
+        let error = library
+            .import_archive(&older_archive)
+            .expect_err("downgrade must be rejected");
+        assert!(error.contains("低于已安装版本"));
+
+        let same_manifest = manifest("Demo Mod", "Example.DemoMod", "2.0.0");
+        let same_archive = downloads.join("Demo Mod-2.0.0-repack.zip");
+        write_archive(
+            &same_archive,
+            &[
+                ("DemoMod/manifest.json", same_manifest.as_str()),
+                ("DemoMod/Mod.dll", "same version dll"),
+            ],
+        );
+        let error = library
+            .import_archive(&same_archive)
+            .expect_err("same version must not silently replace");
+        assert!(error.contains("相同版本"));
+        assert_eq!(library.store.packages.len(), 1);
+        assert_eq!(library.store.packages[0].version, "2.0.0");
+        assert_eq!(
+            fs::read_to_string(component_dir.join("Mod.dll")).expect("current dll"),
+            "current dll"
+        );
+        assert_eq!(
+            fs::read_to_string(component_dir.join("config.json")).expect("config"),
+            r#"{"keep":true}"#
+        );
+        let directories: Vec<String> = fs::read_dir(manager.join("Mods"))
+            .expect("read library")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(directories, ["1"]);
+    }
+
+    #[test]
+    fn update_import_rejects_partial_overlap_and_handles_layout_changes() {
+        let temp = TempDir::new("update-structure");
+        let manager = temp.0.join("LMManager");
+        let downloads = manager.join("Downloads");
+        fs::create_dir_all(&downloads).expect("create downloads");
+        let old_manifest = manifest("Demo Mod", "Example.DemoMod", "1.0.0");
+        let old_archive = downloads.join("Demo Mod-1.0.0.zip");
+        write_archive(
+            &old_archive,
+            &[
+                ("DemoMod/manifest.json", old_manifest.as_str()),
+                ("DemoMod/Mod.dll", "old dll"),
+            ],
+        );
+        let mut library = ModLibrary::load(&manager).expect("load library");
+        library
+            .import_archive(&old_archive)
+            .expect("import old version");
+        let old_config = manager
+            .join("Mods")
+            .join("1")
+            .join("DemoMod")
+            .join("config.json");
+        fs::write(&old_config, r#"{"keep":true}"#).expect("seed config");
+        let game = fake_game(&temp);
+        library
+            .enable_package(1, &game)
+            .expect("enable old package");
+
+        let partial_manifest = manifest("Demo Mod", "Example.DemoMod", "1.1.0");
+        let extra_manifest = manifest("Extra Mod", "Example.Extra", "1.0.0");
+        let partial_archive = downloads.join("Demo Mod-partial.zip");
+        write_archive(
+            &partial_archive,
+            &[
+                ("DemoMod/manifest.json", partial_manifest.as_str()),
+                ("Extra/manifest.json", extra_manifest.as_str()),
+            ],
+        );
+        let error = library
+            .import_archive(&partial_archive)
+            .expect_err("partial component overlap must be rejected");
+        assert!(error.contains("只有部分 UniqueID 相同"));
+        assert_eq!(library.store.packages[0].version, "1.0.0");
+
+        let moved_manifest = manifest("Demo Mod", "Example.DemoMod", "1.1.0");
+        let moved_archive = downloads.join("Demo Mod-moved.zip");
+        write_archive(
+            &moved_archive,
+            &[
+                ("DemoModMoved/manifest.json", moved_manifest.as_str()),
+                ("DemoModMoved/Mod.dll", "moved dll"),
+            ],
+        );
+        let error = library
+            .import_archive(&moved_archive)
+            .expect_err("enabled layout change must be rejected");
+        assert!(error.contains("更改了组件目录结构"));
+        assert!(library.store.packages[0].enabled);
+        assert_eq!(
+            fs::read_to_string(old_config).expect("old config intact"),
+            r#"{"keep":true}"#
+        );
+
+        library
+            .disable_package(1, &game)
+            .expect("disable before layout-changing update");
+        let outcome = library
+            .import_archive(&moved_archive)
+            .expect("disabled package may change layout");
+        assert!(outcome.updated);
+        assert_eq!(outcome.version, "1.1.0");
+        let package = &library.store.packages[0];
+        assert!(!package.enabled);
+        assert_eq!(package.components[0].relative_dir, "DemoModMoved");
+        let new_config = manager
+            .join("Mods")
+            .join("1")
+            .join("DemoModMoved")
+            .join("config.json");
+        assert_eq!(
+            fs::read_to_string(new_config).expect("config moved with component"),
+            r#"{"keep":true}"#
+        );
+        assert!(!game.join("Mods").join("DemoMod").exists());
+        library
+            .enable_package(1, &game)
+            .expect("re-enable moved update");
+        let link = game.join("Mods").join("DemoMod");
+        assert!(is_directory_link(&link));
+        assert_eq!(
+            fs::read_to_string(link.join("Mod.dll")).expect("linked moved dll"),
+            "moved dll"
+        );
     }
 
     #[test]
@@ -5633,6 +6263,45 @@ mod tests {
     }
 
     #[test]
+    fn manage_page_reports_update_import_and_preserved_state() {
+        let (temp, manager_root) = two_package_library("manage-update-import");
+        let new_manifest = manifest("Demo Mod", "Example.DemoMod", "1.1.0");
+        let new_archive = temp.0.join("Demo Mod-1.1.0.zip");
+        write_archive(
+            &new_archive,
+            &[
+                ("DemoMod/manifest.json", new_manifest.as_str()),
+                ("DemoMod/Mod.dll", "updated dll"),
+            ],
+        );
+        let game = fake_game(&temp);
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut manager = ModManager::from_root(manager_root);
+        manager.import_local_archive(&new_archive);
+        let texts = run_mods_frame_events(&ctx, &mut manager, &game, Vec::new(), 0.5);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "已把“Demo Mod”更新到 1.1.0，配置与开关状态已保留。"),
+            "unexpected update import feedback: {texts:#?}"
+        );
+        assert_eq!(manager.package_count().expect("package count"), 2);
+        let package = manager
+            .library
+            .as_ref()
+            .expect("library")
+            .store
+            .packages
+            .iter()
+            .find(|package| package.name == "Demo Mod")
+            .expect("updated package");
+        assert_eq!(package.version, "1.1.0");
+        assert_eq!(package.id, 1);
+        assert!(!package.enabled);
+    }
+
+    #[test]
     fn manage_page_bulk_buttons_enable_and_disable_every_mod() {
         let (temp, manager_root) = two_package_library("manage-bulk");
         let game = fake_game(&temp);
@@ -5942,6 +6611,7 @@ mod tests {
             version: "2.4.1".to_owned(),
             author: "Pathoschild".to_owned(),
             source_archive: "Automated Chests-1.0.0.zip".to_owned(),
+            previous_source_archives: Vec::new(),
             components: vec![ModComponent {
                 relative_dir: "AutomatedChests".to_owned(),
                 name: "Automated Chests Core".to_owned(),

@@ -1,10 +1,14 @@
 [package]
 name = "lmm"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.95"
 description = "LMM - 纯 Rust 编写的桌面应用界面"
 license = "MIT"
+
+[[bin]]
+name = "LMM"
+path = "src/main.rs"
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = [
@@ -27,6 +31,9 @@ ureq = { version = "3.6.1", default-features = false, features = ["native-tls"] 
 zip = { version = "9.10.1", default-features = false, features = [
     "deflate-flate2-zlib-rs",
 ] }
+
+[build-dependencies]
+win-resource-builder = { version = "0.2", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

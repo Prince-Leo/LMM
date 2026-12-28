@@ -178,7 +178,11 @@ fn http_agent(global_timeout: Duration) -> ureq::Agent {
         .timeout_global(Some(global_timeout))
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_per_read(Some(Duration::from_secs(60)))
-        .user_agent("LMM/0.1.0 (Stardew Valley mod manager)")
+        .user_agent(concat!(
+            "LMM/",
+            env!("CARGO_PKG_VERSION"),
+            " (Stardew Valley mod manager)"
+        ))
         .build()
         .into()
 }

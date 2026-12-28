@@ -1,4 +1,11 @@
-use std::sync::Arc;
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
+
+#[cfg(target_os = "windows")]
+use std::env;
 
 use eframe::egui::{
     self, Color32, FontData, FontDefinitions, FontFamily, FontId, TextStyle, ThemePreference,
@@ -33,33 +40,46 @@ pub const WARNING: Color32 = Color32::from_rgb(178, 108, 20);
 pub const DANGER: Color32 = Color32::from_rgb(190, 71, 77);
 
 const BOLD_FAMILY: &str = "LMM Bold";
+static SYSTEM_FONTS: OnceLock<(Option<FontData>, Option<FontData>)> = OnceLock::new();
 
-/// 加载内置中文字体，并固定使用浅色主题。
+/// 使用系统自带的中文字体，并固定使用浅色主题。
 pub fn configure(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-
-    fonts.font_data.insert(
-        "noto-sans-sc".to_owned(),
-        Arc::new(FontData::from_static(include_bytes!(
-            "../assets/fonts/NotoSansSC-Regular.otf"
-        ))),
-    );
-    fonts.font_data.insert(
-        "noto-sans-sc-bold".to_owned(),
-        Arc::new(FontData::from_static(include_bytes!(
-            "../assets/fonts/NotoSansSC-Bold.otf"
-        ))),
-    );
-
+    let (regular_font, bold_font) = system_fonts();
+    let has_regular = regular_font.is_some();
+    if let Some(regular_font) = regular_font.clone() {
+        fonts
+            .font_data
+            .insert("system-cjk".to_owned(), Arc::new(regular_font));
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "system-cjk".to_owned());
+    }
+    let fallback = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let mut bold_family = Vec::new();
+    if let Some(bold_font) = bold_font.clone() {
+        fonts
+            .font_data
+            .insert("system-cjk-bold".to_owned(), Arc::new(bold_font));
+        bold_family.push("system-cjk-bold".to_owned());
+    }
+    if has_regular {
+        bold_family.push("system-cjk".to_owned());
+    }
+    for name in fallback {
+        if !bold_family.contains(&name) {
+            bold_family.push(name);
+        }
+    }
     fonts
         .families
-        .entry(FontFamily::Proportional)
-        .or_default()
-        .insert(0, "noto-sans-sc".to_owned());
-    fonts.families.insert(
-        FontFamily::Name(BOLD_FAMILY.into()),
-        vec!["noto-sans-sc-bold".to_owned(), "noto-sans-sc".to_owned()],
-    );
+        .insert(FontFamily::Name(BOLD_FAMILY.into()), bold_family);
 
     ctx.set_fonts(fonts);
     ctx.set_theme(ThemePreference::Light);
@@ -70,6 +90,84 @@ pub fn configure(ctx: &egui::Context) {
         style.visuals.panel_fill = CONTENT_BG;
         style.visuals.override_text_color = Some(TEXT_PRIMARY);
     });
+}
+
+fn system_fonts() -> &'static (Option<FontData>, Option<FontData>) {
+    SYSTEM_FONTS.get_or_init(|| {
+        #[cfg(target_os = "windows")]
+        let (regular, bold) = {
+            let root = env::var_os("WINDIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            let fonts = root.join("Fonts");
+            let regular = ["msyh.ttc", "msyh.ttf", "simhei.ttf", "simsun.ttc"]
+                .iter()
+                .map(|name| fonts.join(name))
+                .collect::<Vec<_>>();
+            let bold = [
+                "msyhbd.ttc",
+                "msyhbd.ttf",
+                "simhei.ttf",
+                "msyh.ttc",
+                "simsun.ttc",
+            ]
+            .iter()
+            .map(|name| fonts.join(name))
+            .collect::<Vec<_>>();
+            (regular, bold)
+        };
+        #[cfg(target_os = "macos")]
+        let (regular, bold) = {
+            let regular = [
+                "/System/Library/Fonts/PingFang.ttc",
+                "/System/Library/Fonts/STHeiti Light.ttc",
+                "/Library/Fonts/Arial Unicode.ttf",
+            ]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+            let bold = [
+                "/System/Library/Fonts/PingFang.ttc",
+                "/System/Library/Fonts/STHeiti Medium.ttc",
+                "/System/Library/Fonts/STHeiti Light.ttc",
+            ]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+            (regular, bold)
+        };
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let (regular, bold) = {
+            let regular = [
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            ]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+            let bold = [
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            ]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+            (regular, bold)
+        };
+        (load_font(&regular), load_font(&bold))
+    })
+}
+
+fn load_font(candidates: &[PathBuf]) -> Option<FontData> {
+    candidates
+        .iter()
+        .find_map(|path| fs::read(path).ok().map(FontData::from_owned))
 }
 
 pub fn regular(size: f32) -> FontId {

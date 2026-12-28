@@ -17,7 +17,6 @@ const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const OPEN_DATA_FOLDER_BUTTON_ID: &str = "about_open_data_folder";
 const SMAPI_URL: &str = "https://smapi.io/";
 const NEXUS_URL: &str = "https://www.nexusmods.com/stardewvalley";
-const NOTO_URL: &str = "https://github.com/notofonts/noto-cjk";
 
 #[derive(Default)]
 pub(crate) struct AboutPage {
@@ -454,7 +453,7 @@ fn credits_card(ui: &mut Ui, compact: bool) {
         ui.add_space(10.0);
         info_row(ui, "版本", &format!("v{APP_VERSION}"));
         info_row(ui, "程序", "Rust · eframe / egui（OpenGL）");
-        info_row(ui, "字体", "Noto Sans SC · SIL OFL 1.1");
+        info_row(ui, "字体", system_font_label());
         info_row(ui, "程序许可", "MIT");
         ui.add_space(8.0);
         let (divider, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
@@ -473,9 +472,6 @@ fn credits_card(ui: &mut Ui, compact: bool) {
             }
             if link_label(ui, "Nexus Mods ↗", theme::ACCENT) {
                 ui.ctx().open_url(OpenUrl::new_tab(NEXUS_URL));
-            }
-            if link_label(ui, "Noto CJK 字体 ↗", theme::ACCENT) {
-                ui.ctx().open_url(OpenUrl::new_tab(NOTO_URL));
             }
         });
         ui.add_space(8.0);
@@ -512,6 +508,16 @@ fn info_row(ui: &mut Ui, label: &str, value: &str) {
         );
     });
     ui.add_space(6.0);
+}
+
+fn system_font_label() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "系统字体（Windows 优先 Microsoft YaHei）"
+    } else if cfg!(target_os = "macos") {
+        "系统字体（macOS 优先 PingFang SC）"
+    } else {
+        "系统字体（需系统自带中文字体）"
+    }
 }
 
 fn status_line(ui: &mut Ui, text: &str, color: Color32) {

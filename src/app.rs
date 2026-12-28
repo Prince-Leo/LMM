@@ -906,7 +906,7 @@ impl LmmApp {
         painter.text(
             pos2(rect.left() + 41.0, baseline),
             Align2::LEFT_CENTER,
-            "LMM · v0.1.0",
+            concat!("LMM · v", env!("CARGO_PKG_VERSION")),
             theme::regular(12.0),
             theme::SIDEBAR_MUTED,
         );
@@ -2286,7 +2286,7 @@ mod tests {
             "数据留在本机",
             "打开数据文件夹",
             "制作与技术",
-            "Noto Sans SC · SIL OFL 1.1",
+            "系统字体（Windows 优先 Microsoft YaHei）",
             "SMAPI 官网 ↗",
         ] {
             assert!(

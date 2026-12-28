@@ -1,6 +1,8 @@
 # LMM
 
-一个使用纯 Rust 编写的桌面 GUI 原型。界面基于 `eframe` / `egui`，不依赖 WebView、HTML、CSS 或 JavaScript。
+一个使用纯 Rust 编写的星露谷模组管理桌面应用。界面基于 `eframe` / `egui`，不依赖 WebView、HTML、CSS 或 JavaScript。
+
+当前正式版为 **v1.0.0**，Windows x64 分发包中的可执行文件名称为 `LMM.exe`。
 
 ![LMM 首页预览](docs/preview.png)
 
@@ -14,9 +16,9 @@
 - 管理页把导入的 SMAPI 模组包保存在 `LMManager\Mods` 模组库，模组搜索框右侧提供“导入模组”按钮，可从本地选择模组压缩包；已导入模组标题右侧提供“检查更新”“全部启用”和“全部停用”按钮。再次导入同一模组包的新版本时会原地更新，保留编号、开关状态与配置。模组以带 Nexus 封面的响应式网格展示，并支持用卡片上的药丸开关控制是否部署，以及从库中移除。打开开关前会自动检查 manifest 中的必需前置模组，缺失或未打开时阻止启用并列出原因。每个模组卡片都有文件夹图标，可直接打开模组库中的真实目录修改配置。打开开关时在游戏 `Mods` 中创建目录联接；关闭开关只解除联接，模组文件、运行时生成的配置和缓存都保留在模组库中。游戏目录或 SMAPI 尚未配置时，仍会先提示前往设置页。
 - 汉化页扫描模组库中带 `i18n` 的组件，同时支持单文件（`default.json` / `zh.json`）和语言目录（`default/` 与 `zh/` 下的多个 JSON 文件）两种布局，对比各文件的键并标记缺少汉化或翻译不完整的条目；没有中文翻译时可调用 AI 生成，已有中文时会把完整原文和现有译文（超大文件按 JSON 结构分片）交给 AI 补全或改进，AI 只返回需要新增或修改的译文；已完整的条目提供“重新汉化”，可让 AI 重新检查并修改需要润色的译文。AI 接口在设置页选择 OpenAI 兼容或 Anthropic 兼容协议。
 - 备份页可选择要导出的模组包，一键导出为 LMM 模组库备份压缩包；也可一键导入备份压缩包，按组件 UniqueID 检查现有模组冲突，冲突的包跳过且不覆盖现有内容。
-- 关于页展示 LMM 的版本、核心能力、本地数据目录、制作与技术信息，并提供打开 LMManager 文件夹及 SMAPI、Nexus Mods、Noto CJK 字体链接。
+- 关于页展示 LMM 的版本、核心能力、本地数据目录、制作与技术信息，并提供打开 LMManager 文件夹及 SMAPI、Nexus Mods 链接。
 - 支持用键盘 `↑` / `↓` 切换页面，并在首尾循环。
-- 内置 Noto Sans SC 常规与粗体字重，无需系统自带中文字体；窗口图标由代码在运行时绘制。
+- 界面使用系统自带的中文字体（Windows 优先 Microsoft YaHei），不再随程序分发字体文件；窗口图标与可执行文件图标使用同一套 LMM 标志。
 - 内容区随窗口缩放，默认窗口为 1120 × 720，最小为 760 × 600。
 
 ## 首页：启动游戏
@@ -62,7 +64,7 @@
 - **品牌与版本**：顶部展示 LMM 标志、名称“星露谷模组管理器”和版本徽标（从程序版本信息读取）；主视觉卡片说明 LMM 的定位，并用“纯 Rust 构建”“本地优先”“无 WebView”标明主要特性。
 - **能做什么**：用四张能力条目概括模组库管理（含 Nexus 更新检查与导入新版）、下载与导入、备份与恢复和 AI 汉化（含大文件分片与重新汉化）；默认宽度下显示两列，窗口收窄时自动改为单列。
 - **数据留在本机**：显示当前用户的 `LMManager` 实际路径，并提供“打开数据文件夹”按钮；同时说明模组库、下载、备份、设置和手动游戏路径的位置，以及 Nexus/AI API Key 仅保存在本机、只有主动使用联网功能时才会访问对应服务。打开文件夹失败时会在页面上方显示中文错误。
-- **制作与技术**：列出版本、Rust 与 eframe/egui（OpenGL）、字体 Noto Sans SC（SIL OFL 1.1）和程序许可 MIT；“相关链接”可直接打开 SMAPI 官网、Nexus Mods 和 Noto CJK 字体页面。页面内容可滚动，底部显示版本与产品说明。
+- **制作与技术**：列出版本、Rust 与 eframe/egui（OpenGL）、系统自带中文字体（Windows 优先 Microsoft YaHei）和程序许可 MIT；“相关链接”可直接打开 SMAPI 官网和 Nexus Mods。页面内容可滚动，底部显示版本与产品说明。
 
 ## LMManager 数据目录
 
@@ -202,7 +204,7 @@ cargo run --release
 首次构建会下载并编译依赖。构建完成后也可以直接运行：
 
 ```powershell
-.\target\release\lmm.exe
+.\target\release\LMM.exe
 ```
 
 ## 测试
@@ -223,7 +225,7 @@ cargo test -- --ignored
 
 ```text
 .
-├── assets/fonts/        # 内置中文字体及 OFL 授权文本
+├── assets/LMM.ico       # Windows 多尺寸应用图标（窗口运行时图标使用同一图形）
 ├── docs/                # 首页、设置页、游览页、下载页、汉化页、管理页、备份页与关于页预览图
 ├── src/
 │   ├── main.rs          # 窗口配置与程序入口
@@ -241,10 +243,7 @@ cargo test -- --ignored
 │   ├── nxm.rs           # NXM 解析、单实例转发与 Windows nxm:// 注册
 │   ├── stardew.rs       # 游戏路径检测、SMAPI 状态与版本、游戏启动、设置文件读写
 │   └── theme.rs         # 颜色、字体与全局样式
+├── build.rs             # 把应用图标、版本信息与 Windows 清单写入可执行文件资源
 ├── Cargo.toml
 └── Cargo.lock
 ```
-
-## 字体授权
-
-`assets/fonts` 中的 Noto Sans SC 字体来自 [notofonts/noto-cjk](https://github.com/notofonts/noto-cjk)，遵循 SIL Open Font License 1.1，完整授权见 [assets/fonts/OFL.txt](assets/fonts/OFL.txt)。

@@ -200,16 +200,25 @@ pub fn paint_folder_icon(painter: &Painter, center: Pos2, color: Color32) {
 
 /// 运行时绘制 64×64 应用图标，不依赖图片或额外解码库。
 pub fn app_icon() -> IconData {
-    const SIZE: usize = 64;
+    const SIZE: u32 = 64;
+    IconData {
+        rgba: render_app_icon_rgba(SIZE),
+        width: SIZE,
+        height: SIZE,
+    }
+}
+
+fn render_app_icon_rgba(size: u32) -> Vec<u8> {
     const SAMPLES: usize = 4;
-    const BOUNDS: f32 = 3.0;
-    const CORNER_RADIUS: f32 = 15.0;
+    let size = size as usize;
+    let scale = size as f32 / 64.0;
+    let bounds = 3.0 * scale;
+    let corner_radius = 15.0 * scale;
+    let mut rgba = Vec::with_capacity(size * size * 4);
+    let half_inner = size as f32 / 2.0 - bounds - corner_radius;
 
-    let mut rgba = Vec::with_capacity(SIZE * SIZE * 4);
-    let half_inner = SIZE as f32 / 2.0 - BOUNDS - CORNER_RADIUS;
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
+    for y in 0..size {
+        for x in 0..size {
             let mut covered = 0u32;
             let mut red = 0.0;
             let mut green = 0.0;
@@ -220,27 +229,28 @@ pub fn app_icon() -> IconData {
                     let px = x as f32 + (sample_x as f32 + 0.5) / SAMPLES as f32;
                     let py = y as f32 + (sample_y as f32 + 0.5) / SAMPLES as f32;
 
-                    let dx = ((px - SIZE as f32 / 2.0).abs() - half_inner).max(0.0);
-                    let dy = ((py - SIZE as f32 / 2.0).abs() - half_inner).max(0.0);
-                    if dx * dx + dy * dy > CORNER_RADIUS * CORNER_RADIUS {
+                    let dx = ((px - size as f32 / 2.0).abs() - half_inner).max(0.0);
+                    let dy = ((py - size as f32 / 2.0).abs() - half_inner).max(0.0);
+                    if dx * dx + dy * dy > corner_radius * corner_radius {
                         continue;
                     }
 
-                    let t = ((px - BOUNDS) + (py - BOUNDS)) / (2.0 * (SIZE as f32 - 2.0 * BOUNDS));
+                    let t = ((px - bounds) + (py - bounds)) / (2.0 * (size as f32 - 2.0 * bounds));
                     let mut color = [
                         lerp_f32(126.0, 78.0, t),
                         lerp_f32(114.0, 65.0, t),
                         lerp_f32(250.0, 220.0, t),
                     ];
 
-                    let star = (px - 30.0).abs().powf(0.62) + (py - 32.0).abs().powf(0.62);
-                    if star <= 17.0_f32.powf(0.62) {
+                    let star =
+                        (px - 30.0 * scale).abs().powf(0.62) + (py - 32.0 * scale).abs().powf(0.62);
+                    if star <= (17.0 * scale).powf(0.62) {
                         color = [255.0, 255.0, 255.0];
                     }
 
-                    let dot_x = px - 46.5;
-                    let dot_y = py - 20.5;
-                    if dot_x * dot_x + dot_y * dot_y <= 3.1 * 3.1 {
+                    let dot_x = px - 46.5 * scale;
+                    let dot_y = py - 20.5 * scale;
+                    if dot_x * dot_x + dot_y * dot_y <= (3.1 * scale) * (3.1 * scale) {
                         color = [174.0, 240.0, 225.0];
                     }
 
@@ -266,11 +276,7 @@ pub fn app_icon() -> IconData {
         }
     }
 
-    IconData {
-        rgba,
-        width: SIZE as u32,
-        height: SIZE as u32,
-    }
+    rgba
 }
 
 fn lerp_u8(from: u8, to: u8, t: f32) -> u8 {

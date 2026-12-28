@@ -39,6 +39,8 @@ const MOD_COVER_MAX_ACTIVE: usize = 4;
 const MOD_GRID_GAP: f32 = 16.0;
 const MOD_COVER_ASPECT: f32 = 16.0 / 9.0;
 const MOD_SEARCH_HEIGHT: f32 = 38.0;
+const MOD_SEARCH_HINT: &str = "搜索模组名称、作者或 UniqueID…";
+const MOD_SEARCH_EXTRA_WIDTH: f32 = 24.0;
 const MODS_SEARCH_CLEAR_BUTTON_ID: &str = "mods_search_clear_button";
 const MODS_EMPTY_SEARCH_CLEAR_BUTTON_ID: &str = "mods_search_empty_clear_button";
 const MODS_IMPORT_LOCAL_BUTTON_ID: &str = "mods_import_local_button";
@@ -2916,8 +2918,19 @@ fn library_section(
         let clear_reserved = if query.is_empty() { 0.0 } else { 64.0 };
         let import_width = action_button_size(ui, "导入模组", ButtonKind::Primary).x;
         let gap_width = if query.is_empty() { 8.0 } else { 16.0 };
-        let search_width =
+        let hint_width = ui
+            .painter()
+            .layout_no_wrap(
+                MOD_SEARCH_HINT.to_owned(),
+                theme::regular(14.0),
+                theme::TEXT_MUTED,
+            )
+            .size()
+            .x;
+        let desired_search_width = (hint_width + 24.0 + MOD_SEARCH_EXTRA_WIDTH).max(200.0);
+        let max_search_width =
             (ui.available_width() - clear_reserved - import_width - gap_width).max(160.0);
+        let search_width = desired_search_width.min(max_search_width);
         mod_search_field(ui, query, search_width);
         if !query.is_empty()
             && small_button(ui, Id::unique(MODS_SEARCH_CLEAR_BUTTON_ID), "清空", true)
@@ -3045,7 +3058,7 @@ fn mod_search_field(ui: &mut Ui, query: &mut String, width: f32) {
                             .font(theme::regular(14.0))
                             .text_color(theme::TEXT_PRIMARY)
                             .hint_text(
-                                RichText::new("搜索模组名称、作者或 UniqueID…")
+                                RichText::new(MOD_SEARCH_HINT)
                                     .font(theme::regular(14.0))
                                     .color(theme::TEXT_MUTED),
                             )
@@ -4585,6 +4598,25 @@ mod tests {
             .expect("mod search input");
         assert!(import_button.rect.left() >= search_input.rect.right());
         assert!((import_button.rect.center().y - search_input.rect.center().y).abs() < 8.0);
+        let hint_width = ctx.fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(
+                    MOD_SEARCH_HINT.to_owned(),
+                    theme::regular(14.0),
+                    theme::TEXT_MUTED,
+                )
+                .size()
+                .x
+        });
+        let input_width = search_input.rect.width();
+        assert!(
+            input_width >= hint_width,
+            "search placeholder does not fit: {input_width} < {hint_width}"
+        );
+        assert!(
+            input_width <= hint_width + MOD_SEARCH_EXTRA_WIDTH + 4.0,
+            "search field is wider than needed: {input_width} > {hint_width}"
+        );
         assert!(ctx.read_response(Id::unique(("mods_remove", 1))).is_some());
         assert!(
             ctx.read_response(Id::unique(("mods_import", "Second Mod-2.zip")))

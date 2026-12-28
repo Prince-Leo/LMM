@@ -62,17 +62,7 @@ query BrowseMods($filter: ModsFilter, $sort: [ModsSort!], $offset: Int, $count: 
   }
 }
 "#;
-const UPDATE_QUERY: &str = r#"
-query InstalledModVersions($filter: ModsFilter, $count: Int) {
-  mods(filter: $filter, count: $count) {
-    nodes {
-      modId
-      version
-    }
-  }
-}
-"#;
-const UPDATE_RESPONSE_LIMIT: u64 = 2 * 1024 * 1024;
+const UPDATE_RESPONSE_LIMIT: u64 = 4 * 1024 * 1024;
 const REFRESH_BUTTON_ID: &str = "browse_refresh_button";
 const RETRY_BUTTON_ID: &str = "browse_retry_button";
 const GO_SETTINGS_BUTTON_ID: &str = "browse_go_settings_button";
@@ -349,15 +339,16 @@ pub(crate) struct NexusModVersion {
     pub(crate) version: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct UpdateModsData {
-    mods: UpdateModNodes,
-}
-
-#[derive(Debug, Deserialize)]
-struct UpdateModNodes {
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct NexusModFile {
+    #[serde(rename = "fileId")]
+    file_id: u64,
     #[serde(default)]
-    nodes: Vec<NexusModVersion>,
+    version: String,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    date: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1588,7 +1579,10 @@ fn fetch_mods(request: &BrowseRequest, key: &str) -> Result<ModPage, Failure> {
     parse_mods_json(&body)
 }
 
-/// 批量读取 Nexus 页面上这些模组的当前版本。空列表不发出请求。
+/// 批量读取这些模组的当前文件版本。空列表不发出请求。
+///
+/// Nexus 的 `Mod.version` 字段可能仍是作者手动填写的旧版本；这里改为读取文件列表，
+/// 选择最新上传的 MAIN/UPDATE 文件，避免漏报已经上传但页面版本尚未同步的更新。
 pub(crate) fn fetch_nexus_mod_versions(
     mod_ids: &[u64],
     key: &str,
@@ -1604,10 +1598,14 @@ fn fetch_nexus_mod_versions_at(
     mod_ids: &[u64],
     key: &str,
 ) -> Result<Vec<NexusModVersion>, Failure> {
-    let body = serde_json::to_vec(&update_request_body(mod_ids)).map_err(|error| Failure {
-        message: format!("构建 Nexus Mods 更新检查请求失败：{error}"),
-        authentication: false,
-    })?;
+    let mod_ids = unique_mod_ids(mod_ids);
+    let body =
+        serde_json::to_vec(&json!({"query": update_files_query(&mod_ids)})).map_err(|error| {
+            Failure {
+                message: format!("构建 Nexus Mods 更新检查请求失败：{error}"),
+                authentication: false,
+            }
+        })?;
     let mut response = http_agent()
         .post(url)
         .header("apikey", key)
@@ -1624,7 +1622,18 @@ fn fetch_nexus_mod_versions_at(
             message: format!("读取 Nexus Mods 更新信息失败：{error}"),
             authentication: false,
         })?;
-    parse_update_versions_json(&body)
+    let files = parse_update_files_json(&body)?;
+    let mut versions = Vec::new();
+    for mod_id in mod_ids {
+        let alias = format!("m{mod_id}");
+        let Some(mod_files) = files.get(&alias) else {
+            continue;
+        };
+        if let Some(version) = select_current_file_version(mod_files) {
+            versions.push(NexusModVersion { mod_id, version });
+        }
+    }
+    Ok(versions)
 }
 
 fn parse_account_json(body: &str) -> Result<NexusAccount, String> {
@@ -1667,22 +1676,46 @@ fn parse_mods_json(body: &str) -> Result<ModPage, Failure> {
     })
 }
 
-fn parse_update_versions_json(body: &str) -> Result<Vec<NexusModVersion>, Failure> {
-    let envelope: GraphqlEnvelope<UpdateModsData> =
-        serde_json::from_str(body).map_err(|error| Failure {
-            message: format!("解析 Nexus Mods 更新信息失败：{error}"),
+fn parse_update_files_json(body: &str) -> Result<HashMap<String, Vec<NexusModFile>>, Failure> {
+    let envelope: GraphqlEnvelope<HashMap<String, Vec<NexusModFile>>> = serde_json::from_str(body)
+        .map_err(|error| Failure {
+            message: format!("解析 Nexus Mods 更新文件列表失败：{error}"),
             authentication: false,
         })?;
     if let Some(error) = envelope.errors.first() {
         return Err(graphql_failure(&error.message));
     }
-    envelope
-        .data
-        .map(|data| data.mods.nodes)
-        .ok_or_else(|| Failure {
-            message: "Nexus Mods 未返回更新信息。".to_owned(),
-            authentication: false,
+    envelope.data.ok_or_else(|| Failure {
+        message: "Nexus Mods 未返回更新文件信息。".to_owned(),
+        authentication: false,
+    })
+}
+
+fn select_current_file_version(files: &[NexusModFile]) -> Option<String> {
+    let mut current: Vec<&NexusModFile> = files
+        .iter()
+        .filter(|file| {
+            let category = file.category.trim();
+            !category.eq_ignore_ascii_case("OLD_VERSION")
+                && !category.eq_ignore_ascii_case("ARCHIVED")
+                && !category.eq_ignore_ascii_case("REMOVED")
         })
+        .collect();
+    if current.iter().any(|file| is_primary_update_file(file)) {
+        current.retain(|file| is_primary_update_file(file));
+    }
+    let latest = current.into_iter().max_by(|left, right| {
+        left.date
+            .cmp(&right.date)
+            .then_with(|| left.file_id.cmp(&right.file_id))
+    })?;
+    let version = latest.version.trim();
+    (!version.is_empty()).then(|| version.to_owned())
+}
+
+fn is_primary_update_file(file: &NexusModFile) -> bool {
+    let category = file.category.trim();
+    category.eq_ignore_ascii_case("MAIN") || category.eq_ignore_ascii_case("UPDATE")
 }
 
 fn graphql_failure(message: &str) -> Failure {
@@ -1727,34 +1760,25 @@ fn mods_request_body(request: &BrowseRequest) -> Value {
     })
 }
 
-fn update_request_body(mod_ids: &[u64]) -> Value {
+fn unique_mod_ids(mod_ids: &[u64]) -> Vec<u64> {
     let mut unique = Vec::with_capacity(mod_ids.len());
     for mod_id in mod_ids {
         if !unique.contains(mod_id) {
             unique.push(*mod_id);
         }
     }
-    let branches: Vec<Value> = unique
-        .iter()
-        .map(|mod_id| {
-            json!({
-                "op": "AND",
-                "gameDomainName": [{"value": STARDEW_DOMAIN, "op": "EQUALS"}],
-                "gameId": [{"value": STARDEW_GAME_ID.to_string(), "op": "EQUALS"}],
-                "modId": [{"value": mod_id.to_string(), "op": "EQUALS"}]
-            })
-        })
-        .collect();
-    json!({
-        "query": UPDATE_QUERY,
-        "variables": {
-            "filter": {
-                "op": "AND",
-                "filter": [{"op": "OR", "filter": branches}]
-            },
-            "count": unique.len(),
-        }
-    })
+    unique
+}
+
+fn update_files_query(mod_ids: &[u64]) -> String {
+    let mut query = String::from("query InstalledModFiles {");
+    for mod_id in mod_ids {
+        query.push_str(&format!(
+            "\n  m{mod_id}: modFiles(modId: \"{mod_id}\", gameId: \"{STARDEW_GAME_ID}\") {{ fileId version category date }}"
+        ));
+    }
+    query.push_str("\n}");
+    query
 }
 
 fn mods_filter(request: &BrowseRequest) -> Value {
@@ -3592,93 +3616,68 @@ mod tests {
     }
 
     #[test]
-    fn update_request_batches_unique_mod_ids_with_game_scope() {
-        let request = update_request_body(&[239, 541, 239]);
-        assert_eq!(request["variables"]["count"], 2);
-        let filter = &request["variables"]["filter"];
-        assert_eq!(filter["op"], "AND");
-        let branches = filter["filter"][0]["filter"]
-            .as_array()
-            .expect("OR branches");
-        assert_eq!(branches.len(), 2);
-        for (branch, expected_id) in branches.iter().zip(["239", "541"]) {
-            assert_eq!(branch["op"], "AND");
-            assert_eq!(branch["gameDomainName"][0]["value"], STARDEW_DOMAIN);
-            assert_eq!(branch["gameId"][0]["value"], STARDEW_GAME_ID.to_string());
-            assert_eq!(branch["gameId"][0]["op"], "EQUALS");
-            assert_eq!(branch["modId"][0]["value"], expected_id);
-            assert_eq!(branch["modId"][0]["op"], "EQUALS");
-            assert!(branch.get("adultContent").is_none());
+    fn update_files_query_batches_unique_mod_ids_with_game_scope() {
+        let query = update_files_query(&unique_mod_ids(&[239, 541, 239]));
+        assert_eq!(query.matches("modFiles(").count(), 2);
+        for mod_id in [239, 541] {
+            assert!(query.contains(&format!(
+                "m{mod_id}: modFiles(modId: \"{mod_id}\", gameId: \"{STARDEW_GAME_ID}\")"
+            )));
         }
-        assert_eq!(
-            request["variables"]["filter"]["filter"]
-                .as_array()
-                .expect("filter clauses")
-                .len(),
-            1
-        );
-        assert!(
-            request["query"]
-                .as_str()
-                .expect("query string")
-                .contains("modId")
-        );
+        assert!(query.contains("fileId version category date"));
+        assert!(!query.contains("adultContent"));
     }
 
     #[test]
-    fn update_response_parses_versions_and_classifies_authentication_errors() {
+    fn update_files_response_parses_file_ids_and_classifies_authentication_errors() {
         let body = json!({
             "data": {
-                "mods": {
-                    "nodes": [
-                        {"modId": 1915, "version": "2.9.1"},
-                        {"modId": 541, "version": "1.55.0"}
-                    ]
-                }
+                "m1915": [
+                    {"fileId": 10, "version": "2.9.1", "category": "MAIN", "date": 200}
+                ],
+                "m541": []
             }
         })
         .to_string();
-        let versions = parse_update_versions_json(&body).expect("parse update versions");
+        let files = parse_update_files_json(&body).expect("parse update files");
+        assert_eq!(files.len(), 2);
         assert_eq!(
-            versions,
-            vec![
-                NexusModVersion {
-                    mod_id: 1915,
-                    version: "2.9.1".to_owned(),
-                },
-                NexusModVersion {
-                    mod_id: 541,
-                    version: "1.55.0".to_owned(),
-                },
-            ]
+            files["m1915"],
+            vec![NexusModFile {
+                file_id: 10,
+                version: "2.9.1".to_owned(),
+                category: "MAIN".to_owned(),
+                date: 200,
+            }]
         );
+        assert!(files["m541"].is_empty());
 
-        let empty = parse_update_versions_json(r#"{"data":{"mods":{"nodes":[]}}}"#)
-            .expect("empty update response");
+        let empty = parse_update_files_json(r#"{"data":{}}"#).expect("empty update response");
         assert!(empty.is_empty());
 
-        let failure = parse_update_versions_json(
-            r#"{"errors":[{"message":"Please provide a valid API Key"}]}"#,
-        )
-        .expect_err("GraphQL authentication errors must be surfaced");
+        let failure =
+            parse_update_files_json(r#"{"errors":[{"message":"Please provide a valid API Key"}]}"#)
+                .expect_err("GraphQL authentication errors must be surfaced");
         assert!(failure.authentication);
         assert!(failure.message.contains("API Key"));
 
-        let missing = parse_update_versions_json(r#"{"data":null}"#)
+        let missing = parse_update_files_json(r#"{"data":null}"#)
             .expect_err("missing update data must be an error");
-        assert!(missing.message.contains("未返回更新信息"));
+        assert!(missing.message.contains("未返回更新文件信息"));
     }
 
     #[test]
-    fn update_version_fetch_posts_ids_and_returns_parsed_versions() {
+    fn update_version_fetch_posts_file_aliases_and_selects_current_versions() {
         let response_body = json!({
             "data": {
-                "mods": {
-                    "nodes": [
-                        {"modId": 1915, "version": "2.9.1"},
-                        {"modId": 541, "version": "1.55.0"}
-                    ]
-                }
+                "m1915": [
+                    {"fileId": 10, "version": "2.8.0", "category": "MAIN", "date": 100},
+                    {"fileId": 11, "version": "2.9.1", "category": "MAIN", "date": 200},
+                    {"fileId": 12, "version": "9.9.9", "category": "OPTIONAL", "date": 300}
+                ],
+                "m541": [
+                    {"fileId": 20, "version": "1.55.0", "category": "MAIN", "date": 50}
+                ]
             }
         })
         .to_string();
@@ -3703,11 +3702,99 @@ mod tests {
         assert!(head.contains("\r\naccept: application/json"));
         assert!(head.contains("\r\ncontent-type: application/json"));
         let payload: Value = serde_json::from_str(body).expect("parse update request body");
-        assert_eq!(payload["variables"]["count"], 2);
+        let query = payload["query"].as_str().expect("update files query");
+        assert!(query.contains("m1915: modFiles(modId: \"1915\", gameId: \"1303\")"));
+        assert!(query.contains("m541: modFiles(modId: \"541\", gameId: \"1303\")"));
+        assert!(payload.get("variables").is_none());
+    }
+
+    #[test]
+    fn current_file_version_uses_latest_main_or_update_file() {
+        let files = vec![
+            NexusModFile {
+                file_id: 1,
+                version: "0.7.1".to_owned(),
+                category: "OLD_VERSION".to_owned(),
+                date: 100,
+            },
+            NexusModFile {
+                file_id: 2,
+                version: "0.7.2".to_owned(),
+                category: "MAIN".to_owned(),
+                date: 200,
+            },
+            NexusModFile {
+                file_id: 3,
+                version: "0.7.3".to_owned(),
+                category: "UPDATE".to_owned(),
+                date: 300,
+            },
+            NexusModFile {
+                file_id: 4,
+                version: "9.9.9".to_owned(),
+                category: "OPTIONAL".to_owned(),
+                date: 400,
+            },
+            NexusModFile {
+                file_id: 5,
+                version: "99.0.0".to_owned(),
+                category: "ARCHIVED".to_owned(),
+                date: 500,
+            },
+        ];
         assert_eq!(
-            payload["variables"]["filter"]["filter"][0]["filter"][0]["modId"][0]["value"],
-            "1915"
+            select_current_file_version(&files).as_deref(),
+            Some("0.7.3")
         );
+    }
+
+    #[test]
+    fn current_file_version_falls_back_and_ignores_inactive_files() {
+        let optional_only = vec![
+            NexusModFile {
+                file_id: 1,
+                version: "1.0.0".to_owned(),
+                category: "OLD_VERSION".to_owned(),
+                date: 100,
+            },
+            NexusModFile {
+                file_id: 2,
+                version: "1.1.0".to_owned(),
+                category: "OPTIONAL".to_owned(),
+                date: 200,
+            },
+            NexusModFile {
+                file_id: 3,
+                version: "1.2.0".to_owned(),
+                category: "MISCELLANEOUS".to_owned(),
+                date: 300,
+            },
+        ];
+        assert_eq!(
+            select_current_file_version(&optional_only).as_deref(),
+            Some("1.2.0")
+        );
+        let inactive_only = vec![
+            NexusModFile {
+                file_id: 1,
+                version: "1.0.0".to_owned(),
+                category: "ARCHIVED".to_owned(),
+                date: 100,
+            },
+            NexusModFile {
+                file_id: 2,
+                version: "1.1.0".to_owned(),
+                category: "REMOVED".to_owned(),
+                date: 200,
+            },
+            NexusModFile {
+                file_id: 3,
+                version: "1.2.0".to_owned(),
+                category: "OLD_VERSION".to_owned(),
+                date: 300,
+            },
+        ];
+        assert_eq!(select_current_file_version(&inactive_only), None);
     }
 
     fn spawn_json_server(

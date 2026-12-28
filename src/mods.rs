@@ -3143,7 +3143,7 @@ fn compare_prerelease(installed: &[VersionIdentifier], nexus: &[VersionIdentifie
     installed.len().cmp(&nexus.len())
 }
 
-/// 比较已安装版本与 Nexus 页面版本。无法解析时返回 `Unknown`，不把它当作有更新。
+/// 比较已安装版本与 Nexus 当前文件版本。无法解析时返回 `Unknown`，不把它当作有更新。
 fn compare_installed_with_nexus(installed: &str, nexus: &str) -> VersionComparison {
     let (Some(installed), Some(nexus)) = (
         parse_comparable_version(installed),

@@ -3,8 +3,10 @@ name = "lmm"
 version = "1.0.0"
 edition = "2024"
 rust-version = "1.95"
-description = "LMM - 纯 Rust 编写的桌面应用界面"
+description = "LMM - 用 Rust 编写的星露谷物语模组管理器"
 license = "MIT"
+readme = "README.md"
+keywords = ["stardew-valley", "mod-manager", "egui", "nexus-mods", "windows"]
 
 [[bin]]
 name = "LMM"

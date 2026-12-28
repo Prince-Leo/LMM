@@ -4,6 +4,21 @@
 
 当前正式版为 **v1.0.0**，Windows x64 分发包中的可执行文件名称为 `LMM.exe`。
 
+## 下载与安装
+
+- 系统要求：Windows 10 / 11（64 位），需要可用的 OpenGL 图形驱动。
+- 从 [GitHub Releases](../../releases/latest) 下载 `LMM-Windows-x64-v1.0.0.zip`，解压到任意文件夹后运行 `LMM.exe`。
+- 不需要安装 Rust、.NET 或其他运行库，也不需要单独安装字体；界面使用系统自带中文字体。
+- 便携包不写入程序目录，配置、模组库、下载和备份都保存在当前用户的 `文档\LMManager`。
+- 源代码构建方式见[从源码构建](#从源码构建)。
+
+## 隐私与联网
+
+- LMM 不需要账号，不收集遥测，也不会上传模组库或本地配置。
+- Nexus Mods API Key 和 AI 接口 API Key 仅保存在本机 `LMManager` 目录中，不会随程序分发。
+- 只有主动使用浏览、下载、检查更新、AI 汉化、SMAPI 安装或打开网页等服务时才会访问网络。
+- AI 汉化只发送界面显示的模组名、组件名、文件名、字段路径和翻译文件内容，不发送本地路径或 API Key。
+
 ![LMM 首页预览](docs/preview.png)
 
 ## 当前功能
@@ -193,7 +208,7 @@ Nexus 免费账户不能仅凭 API Key 直接调用下载接口。浏览器文�
 - **关闭游戏后再操作**：检测到 `Stardew Valley.exe` 或 `StardewModdingAPI.exe` 正在运行时，会拒绝切换开关，避免正在加载的 DLL 或正在写入的配置处于不一致状态。
 - **当前边界**：这一版只管理导入到模组库的模组包（可从下载页、管理页或备份导入）；不会自动把游戏 `Mods` 中已有的真实文件夹搬进模组库，也不会自动下载或安装更新。下载新版压缩包并导入后，可按上述规则原地升级同 UniqueID 的模组包。已有的 `ConsoleCommands`、`SaveBackup` 等 SMAPI 自带目录会保持原样。
 
-## 运行
+## 从源码构建
 
 需要 Rust 1.95 或更高版本（使用 Rust 2024 Edition）以及 Cargo。
 
@@ -247,3 +262,23 @@ cargo test -- --ignored
 ├── Cargo.toml
 └── Cargo.lock
 ```
+
+## 参与贡献
+
+欢迎提交 Issue 和 Pull Request。开发环境、检查命令和提交约定见 [CONTRIBUTING.md](CONTRIBUTING.md)；安全问题请按 [SECURITY.md](SECURITY.md) 私下报告。
+
+提交前请至少运行：
+
+```powershell
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+## 开源许可
+
+本项目以 [MIT License](LICENSE) 开源，版权归 LMM contributors 所有。
+
+## 免责声明
+
+LMM 是社区开发的第三方工具，与 ConcernedApe、SMAPI、Nexus Mods 或任何模组作者没有隶属或官方关联。《星露谷物语》及相关名称、模组和商标归各自权利人所有。

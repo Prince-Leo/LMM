@@ -1,4 +1,10 @@
 /target/
+/dist/
 *.pdb
+*.log
+.env
+.env.*
+.idea/
+.vscode/
 .DS_Store
 Thumbs.db

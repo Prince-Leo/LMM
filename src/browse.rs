@@ -79,6 +79,7 @@ pub const NEXUS_API_KEY_URL: &str = "https://www.nexusmods.com/users/myaccount?t
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ModSort {
+    Relevance,
     Newest,
     #[default]
     Downloads,
@@ -88,7 +89,8 @@ pub enum ModSort {
 }
 
 impl ModSort {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::Relevance,
         Self::Newest,
         Self::Downloads,
         Self::Endorsements,
@@ -98,6 +100,7 @@ impl ModSort {
 
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Relevance => "最佳匹配",
             Self::Newest => "最新发布",
             Self::Downloads => "下载最多",
             Self::Endorsements => "推荐最多",
@@ -108,6 +111,7 @@ impl ModSort {
 
     fn graphql_field(self) -> &'static str {
         match self {
+            Self::Relevance => "relevance",
             Self::Newest => "createdAt",
             Self::Downloads => "downloads",
             Self::Endorsements => "endorsements",
@@ -121,6 +125,10 @@ impl ModSort {
             Self::Name => "ASC",
             _ => "DESC",
         }
+    }
+
+    fn available_for(self, has_query: bool) -> bool {
+        self != Self::Relevance || has_query
     }
 
     fn graphql_variable(self) -> Value {
@@ -639,6 +647,7 @@ impl BrowseState {
     fn toolbar(&mut self, ui: &mut Ui, busy: bool, action: &mut BrowseAction) {
         let selected_category = self.request.category.as_deref();
         let selected_sort = self.request.sort;
+        let allow_relevance = !self.request.query.is_empty();
         let enabled = !busy;
         if ui.available_width() >= 720.0 {
             let search_width = (ui.available_width() - 500.0).max(220.0);
@@ -655,7 +664,7 @@ impl BrowseState {
                 {
                     *action = BrowseAction::SelectCategory(category);
                 }
-                if let Some(sort) = sort_combo(ui, selected_sort, enabled) {
+                if let Some(sort) = sort_combo(ui, selected_sort, enabled, allow_relevance) {
                     *action = BrowseAction::SelectSort(sort);
                 }
                 if small_button(ui, Id::unique(REFRESH_BUTTON_ID), "刷新", enabled) {
@@ -682,7 +691,7 @@ impl BrowseState {
                 {
                     *action = BrowseAction::SelectCategory(category);
                 }
-                if let Some(sort) = sort_combo(ui, selected_sort, enabled) {
+                if let Some(sort) = sort_combo(ui, selected_sort, enabled, allow_relevance) {
                     *action = BrowseAction::SelectSort(sort);
                 }
                 if small_button(ui, Id::unique(REFRESH_BUTTON_ID), "刷新", enabled) {
@@ -900,13 +909,24 @@ impl BrowseState {
             BrowseAction::SubmitSearch => {
                 let input = clean_search(&self.query_input);
                 self.query_input = input.clone();
+                let previous_query = self.request.query.clone();
                 if let Some(mod_id) = parse_mod_reference(&input) {
                     self.request.query.clear();
                     self.request.mod_id = Some(mod_id);
                     self.request.category = None;
+                    if self.request.sort == ModSort::Relevance {
+                        self.request.sort = ModSort::Downloads;
+                    }
                 } else {
+                    let is_new_query = !input.is_empty() && input != previous_query;
+                    let is_cleared = input.is_empty();
                     self.request.query = input;
                     self.request.mod_id = None;
+                    if is_new_query {
+                        self.request.sort = ModSort::Relevance;
+                    } else if is_cleared && self.request.sort == ModSort::Relevance {
+                        self.request.sort = ModSort::Downloads;
+                    }
                 }
                 self.request.page = 1;
                 self.error = None;
@@ -923,6 +943,9 @@ impl BrowseState {
                 self.start_fetch();
             }
             BrowseAction::SelectSort(sort) => {
+                if !sort.available_for(!self.request.query.is_empty()) {
+                    return false;
+                }
                 if self.request.sort == sort {
                     return false;
                 }
@@ -950,6 +973,9 @@ impl BrowseState {
                 self.request.query.clear();
                 self.request.mod_id = None;
                 self.request.category = None;
+                if self.request.sort == ModSort::Relevance {
+                    self.request.sort = ModSort::Downloads;
+                }
                 self.request.page = 1;
                 self.error = None;
                 self.start_fetch();
@@ -2065,7 +2091,12 @@ fn category_combo(
     chosen
 }
 
-fn sort_combo(ui: &mut Ui, selected: ModSort, enabled: bool) -> Option<ModSort> {
+fn sort_combo(
+    ui: &mut Ui,
+    selected: ModSort,
+    enabled: bool,
+    allow_relevance: bool,
+) -> Option<ModSort> {
     let mut chosen = None;
     let popup_style = ui.style().as_ref().clone();
     let _ = ui.scope(|ui| {
@@ -2080,7 +2111,10 @@ fn sort_combo(ui: &mut Ui, selected: ModSort, enabled: bool) -> Option<ModSort> 
                         .color(theme::TEXT_PRIMARY),
                 )
                 .show_ui(ui, |ui| {
-                    for sort in ModSort::ALL {
+                    for sort in ModSort::ALL
+                        .into_iter()
+                        .filter(|sort| sort.available_for(allow_relevance))
+                    {
                         if ui
                             .selectable_label(selected == sort, sort.label())
                             .clicked()
@@ -2838,8 +2872,19 @@ mod tests {
     fn sort_options_match_graphql_fields_and_directions() {
         assert_eq!(
             ModSort::ALL.map(ModSort::label),
-            ["最新发布", "下载最多", "推荐最多", "最近更新", "名称 A–Z"]
+            [
+                "最佳匹配",
+                "最新发布",
+                "下载最多",
+                "推荐最多",
+                "最近更新",
+                "名称 A–Z"
+            ]
         );
+        assert_eq!(ModSort::Relevance.graphql_field(), "relevance");
+        assert_eq!(ModSort::Relevance.direction(), "DESC");
+        assert!(!ModSort::Relevance.available_for(false));
+        assert!(ModSort::Relevance.available_for(true));
         assert_eq!(ModSort::Newest.graphql_field(), "createdAt");
         assert_eq!(ModSort::Downloads.graphql_field(), "downloads");
         assert_eq!(ModSort::Endorsements.graphql_field(), "endorsements");
@@ -3027,6 +3072,17 @@ mod tests {
                 .as_array()
                 .map(Vec::len),
             Some(2)
+        );
+
+        let relevance = BrowseRequest {
+            query: "Input Method Fix".to_owned(),
+            sort: ModSort::Relevance,
+            ..BrowseRequest::default()
+        };
+        let body = mods_request_body(&relevance);
+        assert_eq!(
+            body["variables"]["sort"][0]["relevance"]["direction"],
+            "DESC"
         );
 
         let id_request = BrowseRequest {
@@ -3289,6 +3345,7 @@ mod tests {
         state.query_input = "  automate   farm ".to_owned();
         assert!(!state.handle_action(BrowseAction::SubmitSearch));
         assert_eq!(state.request.query, "automate farm");
+        assert_eq!(state.request.sort, ModSort::Relevance);
         assert_eq!(state.request.page, 1);
 
         state.request.page = 3;
@@ -3329,6 +3386,40 @@ mod tests {
         assert_eq!(state.request.category, None);
         assert_eq!(state.request.sort, ModSort::Name);
         assert_eq!(state.request.page, 1);
+    }
+
+    #[test]
+    fn new_text_search_uses_relevance_and_clearing_restores_downloads() {
+        let mut state = BrowseState {
+            query_input: "Input Method Fix".to_owned(),
+            ..BrowseState::default()
+        };
+        state.handle_action(BrowseAction::SubmitSearch);
+        assert_eq!(state.request.sort, ModSort::Relevance);
+
+        state.handle_action(BrowseAction::SelectSort(ModSort::Downloads));
+        state.handle_action(BrowseAction::SubmitSearch);
+        assert_eq!(
+            state.request.sort,
+            ModSort::Downloads,
+            "re-submitting the same query keeps an explicit sort"
+        );
+
+        state.query_input = "another query".to_owned();
+        state.handle_action(BrowseAction::SubmitSearch);
+        assert_eq!(state.request.sort, ModSort::Relevance);
+
+        state.query_input.clear();
+        state.handle_action(BrowseAction::SubmitSearch);
+        assert_eq!(state.request.sort, ModSort::Downloads);
+        assert!(!state.handle_action(BrowseAction::SelectSort(ModSort::Relevance)));
+
+        state.query_input = "Input Method Fix".to_owned();
+        state.handle_action(BrowseAction::SubmitSearch);
+        state.query_input = "3753".to_owned();
+        state.handle_action(BrowseAction::SubmitSearch);
+        assert_eq!(state.request.mod_id, Some(3753));
+        assert_eq!(state.request.sort, ModSort::Downloads);
     }
 
     #[test]

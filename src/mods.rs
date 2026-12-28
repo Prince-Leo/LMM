@@ -10,14 +10,14 @@ use std::{
 };
 
 use eframe::egui::{
-    self, Align, Color32, ColorImage, CornerRadius, CursorIcon, Id, Label, Layout, Rect, RichText,
-    ScrollArea, Sense, Stroke, StrokeKind, TextWrapMode, TextureHandle, TextureOptions, Ui,
-    UiBuilder, pos2, vec2,
+    self, Align, Color32, ColorImage, CornerRadius, CursorIcon, Frame, Id, Label, Layout, Margin,
+    Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextWrapMode, TextureHandle,
+    TextureOptions, Ui, UiBuilder, pos2, vec2,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    app::{pill_badge, settings_card_frame},
+    app::{ButtonKind, action_button, pill_badge, settings_card_frame},
     browse::{CoverState, cover_uv, fetch_nexus_mod_cover, small_button},
     config, icons,
     localize::LocalizationTarget,
@@ -33,6 +33,10 @@ const MOD_COVER_CACHE_CAPACITY: usize = 48;
 const MOD_COVER_MAX_ACTIVE: usize = 4;
 const MOD_GRID_GAP: f32 = 16.0;
 const MOD_COVER_ASPECT: f32 = 16.0 / 9.0;
+const MOD_SEARCH_HEIGHT: f32 = 38.0;
+const MODS_SEARCH_CLEAR_BUTTON_ID: &str = "mods_search_clear_button";
+const MODS_EMPTY_SEARCH_CLEAR_BUTTON_ID: &str = "mods_search_empty_clear_button";
+pub(crate) const MODS_SEARCH_INPUT_ID: &str = "mods_search_input";
 
 fn store_version() -> u32 {
     1
@@ -1505,6 +1509,7 @@ pub struct ModManager {
     notice: Option<(String, Color32)>,
     pending_notice: Option<(String, Color32)>,
     covers: ModCoverCache,
+    mod_query: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1638,6 +1643,7 @@ impl ModManager {
                             &self.covers,
                             key.is_some(),
                             compact,
+                            &mut self.mod_query,
                             &mut action,
                         );
                         ui.add_space(6.0);
@@ -2098,6 +2104,7 @@ fn library_section(
     covers: &ModCoverCache,
     has_key: bool,
     compact: bool,
+    query: &mut String,
     action: &mut ModAction,
 ) {
     ui.horizontal(|ui| {
@@ -2112,8 +2119,8 @@ fn library_section(
                 .color(theme::TEXT_SECONDARY),
         );
     });
-    ui.add_space(10.0);
     if library.store.packages.is_empty() {
+        ui.add_space(10.0);
         settings_card_frame(compact).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
@@ -2135,10 +2142,83 @@ fn library_section(
         });
         return;
     }
+    ui.add_space(9.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let clear_reserved = if query.is_empty() { 0.0 } else { 64.0 };
+        let search_width = (ui.available_width() - clear_reserved).max(160.0);
+        mod_search_field(ui, query, search_width);
+        if !query.is_empty()
+            && small_button(ui, Id::unique(MODS_SEARCH_CLEAR_BUTTON_ID), "清空", true)
+        {
+            query.clear();
+        }
+    });
+    ui.add_space(10.0);
+    let total = library.store.packages.len();
+    let terms = mod_search_terms(query);
+    let searching = !terms.is_empty();
+    let packages: Vec<&ModPackage> = library
+        .store
+        .packages
+        .iter()
+        .rev()
+        .filter(|package| package_matches_search(package, &terms))
+        .collect();
+    if searching {
+        ui.label(
+            RichText::new(format!("找到 {} / {total} 个模组", packages.len()))
+                .font(theme::regular(12.5))
+                .color(theme::TEXT_SECONDARY),
+        );
+        ui.add_space(10.0);
+    }
+    if packages.is_empty() {
+        let mut clear_requested = false;
+        settings_card_frame(compact).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("没有找到匹配的模组")
+                    .font(theme::bold(17.0))
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.add_space(4.0);
+            ui.add(
+                Label::new(
+                    RichText::new(format!(
+                        "没有找到与“{}”匹配的模组。可以搜索名称、作者、版本、UniqueID 或组件名，多个关键词用空格分隔。",
+                        query.trim()
+                    ))
+                    .font(theme::regular(13.0))
+                    .color(theme::TEXT_SECONDARY),
+                )
+                .wrap_mode(TextWrapMode::Wrap),
+            );
+            ui.add_space(12.0);
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 42.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    if action_button(
+                        ui,
+                        Id::unique(MODS_EMPTY_SEARCH_CLEAR_BUTTON_ID),
+                        "清空搜索",
+                        ButtonKind::Primary,
+                        true,
+                    ) {
+                        clear_requested = true;
+                    }
+                },
+            );
+        });
+        if clear_requested {
+            query.clear();
+        }
+        return;
+    }
     let columns = mods_grid_columns(ui.available_width());
     let card_width = mods_grid_card_width(ui.available_width(), columns);
     let card_height = mods_grid_card_height(card_width);
-    let packages: Vec<&ModPackage> = library.store.packages.iter().rev().collect();
     for row in packages.chunks(columns) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = MOD_GRID_GAP;
@@ -2149,6 +2229,83 @@ fn library_section(
         });
         ui.add_space(MOD_GRID_GAP);
     }
+}
+
+fn mod_search_field(ui: &mut Ui, query: &mut String, width: f32) {
+    let input_id = Id::unique(MODS_SEARCH_INPUT_ID);
+    let focused = ui.memory(|memory| memory.has_focus(input_id));
+    ui.allocate_ui_with_layout(
+        vec2(width, MOD_SEARCH_HEIGHT),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            Frame::new()
+                .fill(if focused {
+                    theme::CARD_BG
+                } else {
+                    theme::FIELD_BG
+                })
+                .stroke(Stroke::new(
+                    if focused { 1.5 } else { 1.0 },
+                    if focused {
+                        theme::ACCENT
+                    } else {
+                        theme::FIELD_BORDER
+                    },
+                ))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    ui.set_width((width - 24.0).max(80.0));
+                    ui.add(
+                        TextEdit::singleline(query)
+                            .id(input_id)
+                            .frame(Frame::NONE)
+                            .font(theme::regular(14.0))
+                            .text_color(theme::TEXT_PRIMARY)
+                            .hint_text(
+                                RichText::new("搜索模组名称、作者或 UniqueID…")
+                                    .font(theme::regular(14.0))
+                                    .color(theme::TEXT_MUTED),
+                            )
+                            .margin(Margin::ZERO)
+                            .desired_width(f32::INFINITY)
+                            .char_limit(160),
+                    );
+                });
+        },
+    );
+}
+
+fn mod_search_terms(query: &str) -> Vec<String> {
+    query.split_whitespace().map(str::to_lowercase).collect()
+}
+
+fn package_matches_search(package: &ModPackage, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    let mut haystack = String::new();
+    for value in [&package.name, &package.author, &package.version] {
+        haystack.push_str(value);
+        haystack.push('\n');
+    }
+    for component in &package.components {
+        for value in [
+            &component.name,
+            &component.author,
+            &component.version,
+            &component.unique_id,
+        ] {
+            haystack.push_str(value);
+            haystack.push('\n');
+        }
+        if let Some(mod_id) = component.nexus_mod_id {
+            haystack.push_str(&mod_id.to_string());
+            haystack.push('\n');
+        }
+    }
+    let haystack = haystack.to_lowercase();
+    terms.iter().all(|term| haystack.contains(term))
 }
 
 fn mods_grid_columns(width: f32) -> usize {
@@ -2631,7 +2788,7 @@ mod tests {
         sync::atomic::{AtomicU64, Ordering},
     };
 
-    use eframe::egui::{self, Event, Pos2, RawInput};
+    use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, RawInput};
 
     use super::*;
 
@@ -2726,9 +2883,20 @@ mod tests {
         manager: &mut ModManager,
         game_dir: &Path,
     ) -> Vec<String> {
+        run_mods_frame_events(ctx, manager, game_dir, Vec::new(), 0.0)
+    }
+
+    fn run_mods_frame_events(
+        ctx: &egui::Context,
+        manager: &mut ModManager,
+        game_dir: &Path,
+        events: Vec<Event>,
+        time: f64,
+    ) -> Vec<String> {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1120.0, 1200.0))),
-            events: Vec::<Event>::new(),
+            events,
+            time: Some(time),
             ..Default::default()
         };
         let output = ctx.run_ui(input, |ui| {
@@ -2744,6 +2912,46 @@ mod tests {
         }
         output.drop_without_applying_deltas();
         texts
+    }
+
+    fn pointer_button(position: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos: position,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn click_mods_at(
+        ctx: &egui::Context,
+        manager: &mut ModManager,
+        game_dir: &Path,
+        target: Pos2,
+        time: f64,
+    ) {
+        run_mods_frame_events(
+            ctx,
+            manager,
+            game_dir,
+            vec![Event::PointerMoved(target)],
+            time,
+        );
+        run_mods_frame_events(
+            ctx,
+            manager,
+            game_dir,
+            vec![pointer_button(target, true)],
+            time + 0.05,
+        );
+        run_mods_frame_events(
+            ctx,
+            manager,
+            game_dir,
+            vec![pointer_button(target, false)],
+            time + 0.10,
+        );
+        run_mods_frame_events(ctx, manager, game_dir, Vec::new(), time + 0.25);
     }
 
     fn collect_texts(shape: &egui::Shape, texts: &mut Vec<String>) {
@@ -3265,5 +3473,106 @@ mod tests {
             ctx.read_response(Id::unique(("mods_import", "Second Mod-2.zip")))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn manage_search_matches_name_author_version_and_unique_id() {
+        let package = ModPackage {
+            id: 1,
+            name: "Automated Chests".to_owned(),
+            version: "2.4.1".to_owned(),
+            author: "Pathoschild".to_owned(),
+            source_archive: "Automated Chests-1.0.0.zip".to_owned(),
+            components: vec![ModComponent {
+                relative_dir: "AutomatedChests".to_owned(),
+                name: "Automated Chests Core".to_owned(),
+                version: "2.4.1".to_owned(),
+                author: "Pathoschild".to_owned(),
+                unique_id: "Pathoschild.AutomatedChests".to_owned(),
+                link_name: None,
+                nexus_mod_id: Some(1234),
+                required_dependencies: Vec::new(),
+            }],
+            enabled: true,
+            deployed_mods_dir: None,
+        };
+        for query in [
+            "automated",
+            "CHESTS",
+            "pathoschild",
+            "2.4.1",
+            "pathoschild.automatedchests",
+            "1234",
+            "core automated",
+            "  pathoschild   chests  ",
+        ] {
+            assert!(
+                package_matches_search(&package, &mod_search_terms(query)),
+                "query {query:?} should match"
+            );
+        }
+        for query in ["not-there", "automated missingword", "9999"] {
+            assert!(
+                !package_matches_search(&package, &mod_search_terms(query)),
+                "query {query:?} should not match"
+            );
+        }
+        assert!(package_matches_search(&package, &mod_search_terms("   ")));
+    }
+
+    #[test]
+    fn manage_search_filters_cards_and_clear_restores_all_mods() {
+        let (temp, manager_root, archive, mut library) = demo_library("manage-search");
+        library.import_archive(&archive).expect("import first mod");
+        let second = manager_root.join("Downloads").join("Second Mod-2.zip");
+        write_demo_archive(&second, "SecondMod", "Second Mod", "Example.SecondMod");
+        library.import_archive(&second).expect("import second mod");
+        drop(library);
+        let game = fake_game(&temp);
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let mut manager = ModManager::from_root(manager_root);
+
+        let texts = run_mods_frame(&ctx, &mut manager, &game);
+        assert!(
+            ctx.read_response(Id::unique(MODS_SEARCH_INPUT_ID))
+                .is_some()
+        );
+        assert!(texts.iter().any(|text| text == "共 2 个"));
+
+        manager.mod_query = "second".to_owned();
+        let texts = run_mods_frame(&ctx, &mut manager, &game);
+        assert!(texts.iter().any(|text| text.contains("Second Mod")));
+        assert!(!texts.iter().any(|text| text == "Demo Mod"));
+        assert!(texts.iter().any(|text| text == "找到 1 / 2 个模组"));
+        assert!(ctx.read_response(Id::unique(("mods_toggle", 2))).is_some());
+
+        manager.mod_query = "EXAMPLE.DEMOMOD".to_owned();
+        let texts = run_mods_frame(&ctx, &mut manager, &game);
+        assert!(texts.iter().any(|text| text == "Demo Mod"));
+        assert!(!texts.iter().any(|text| text.contains("Second Mod")));
+        assert!(texts.iter().any(|text| text == "找到 1 / 2 个模组"));
+
+        manager.mod_query = "missing-mod".to_owned();
+        let texts = run_mods_frame(&ctx, &mut manager, &game);
+        assert!(texts.iter().any(|text| text == "没有找到匹配的模组"));
+        assert!(texts.iter().any(|text| text == "找到 0 / 2 个模组"));
+        assert!(texts.iter().any(|text| text == "清空搜索"));
+        assert!(
+            ctx.read_response(Id::unique(MODS_EMPTY_SEARCH_CLEAR_BUTTON_ID))
+                .is_some()
+        );
+        let clear_rect = ctx
+            .read_response(Id::unique(MODS_EMPTY_SEARCH_CLEAR_BUTTON_ID))
+            .expect("empty search clear button")
+            .rect;
+        click_mods_at(&ctx, &mut manager, &game, clear_rect.center(), 1.0);
+        assert!(manager.mod_query.is_empty());
+        let texts = run_mods_frame_events(&ctx, &mut manager, &game, Vec::new(), 1.5);
+        assert!(texts.iter().any(|text| text == "Demo Mod"));
+        assert!(texts.iter().any(|text| text == "Second Mod"));
+        assert!(!texts.iter().any(|text| text == "没有找到匹配的模组"));
+        assert!(ctx.read_response(Id::unique(("mods_toggle", 1))).is_some());
+        assert!(ctx.read_response(Id::unique(("mods_toggle", 2))).is_some());
     }
 }

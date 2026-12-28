@@ -1686,8 +1686,11 @@ impl LmmApp {
             ctx.request_repaint();
         }
 
-        let editing_path = ui.memory(|memory| memory.has_focus(Id::unique(PATH_INPUT_ID)));
-        if !editing_path {
+        let editing_text = ui.memory(|memory| {
+            memory.has_focus(Id::unique(PATH_INPUT_ID))
+                || memory.has_focus(Id::unique(mods::MODS_SEARCH_INPUT_ID))
+        });
+        if !editing_text {
             if ui.input(|input| input.key_pressed(Key::ArrowDown)) {
                 self.step_page(1);
             }

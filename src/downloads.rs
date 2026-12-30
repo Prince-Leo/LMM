@@ -18,8 +18,8 @@ use eframe::egui::{
     ScrollArea, Sense, Stroke, TextWrapMode, Ui, UiBuilder, pos2, vec2,
 };
 use serde::Deserialize;
-use url::Url;
 
+use crate::app::status_line;
 use crate::{
     app::{ButtonKind, action_button, pill_badge, settings_card_frame},
     browse::small_button,
@@ -27,7 +27,7 @@ use crate::{
     icons::{self, NavIcon},
     mods::ModManager,
     nxm::{self, NxmLink},
-    theme,
+    theme, url_utils,
 };
 
 const API_BASE: &str = "https://api.nexusmods.com/v1";
@@ -259,7 +259,8 @@ impl DownloadManager {
         if self.handler.is_none() {
             self.handler = Some(nxm::current_handler());
         }
-        let handler = self.handler.clone().unwrap_or_default();
+        let default_handler = nxm::NxmHandlerInfo::default();
+        let handler = self.handler.as_ref().unwrap_or(&default_handler);
         let pending_first = imports.has_pending_imports();
         paint_background(ui, rect);
 
@@ -305,7 +306,7 @@ impl DownloadManager {
                             status_line(ui, notice, *color);
                             ui.add_space(10.0);
                         }
-                        protocol_card(ui, &handler, compact, &mut action);
+                        protocol_card(ui, handler, compact, &mut action);
                         ui.add_space(16.0);
                         if pending_first {
                             imports.show_pending_imports(ui, compact);
@@ -694,13 +695,9 @@ fn run_download_job(job: &DownloadJob) -> Result<PathBuf, JobFailure> {
 }
 
 /// Nexus 的下载地址可能把文件名中的空格保留为原始字符。ureq 的 URI 解析器
-/// 会拒绝它们，所以先用 url 解析并编码，再交给 HTTP 客户端。
+/// 会拒绝它们，所以先规范化并百分号编码，再交给 HTTP 客户端。
 fn normalize_download_uri(raw: &str) -> Option<String> {
-    let url = Url::parse(raw.trim()).ok()?;
-    if url.scheme() != "https" || url.host_str().is_none() {
-        return None;
-    }
-    Some(url.to_string())
+    url_utils::normalize_https(raw)
 }
 
 fn https_download_uris(links: &[DownloadLink]) -> Vec<String> {
@@ -737,10 +734,7 @@ fn download_from_mirrors(
             }
             Err(JobFailure::Message(message)) => {
                 let _ = fs::remove_file(part_path);
-                let host = Url::parse(uri)
-                    .ok()
-                    .and_then(|url| url.host_str().map(str::to_owned))
-                    .unwrap_or_else(|| "下载服务器".to_owned());
+                let host = url_utils::host_of(uri).unwrap_or_else(|| "下载服务器".to_owned());
                 failures.push(format!("{host}：{message}"));
             }
         }
@@ -762,7 +756,7 @@ fn fetch_file_info(link: &NxmLink, key: &str) -> Result<NexusFileInfo, JobFailur
         "{API_BASE}/games/{STARDEW_DOMAIN}/mods/{}/files/{}.json",
         link.mod_id, link.file_id
     );
-    let mut response = http_agent()
+    let mut response = crate::net::api()
         .get(&url)
         .header("apikey", key)
         .header("Accept", "application/json")
@@ -779,18 +773,18 @@ fn fetch_file_info(link: &NxmLink, key: &str) -> Result<NexusFileInfo, JobFailur
 }
 
 fn fetch_download_links(link: &NxmLink, key: &str) -> Result<Vec<DownloadLink>, JobFailure> {
-    let mut url = Url::parse(&format!(
+    let mut url = format!(
         "{API_BASE}/games/{STARDEW_DOMAIN}/mods/{}/files/{}/download_link.json",
         link.mod_id, link.file_id
-    ))
-    .map_err(|error| JobFailure::Message(format!("下载接口地址无效：{error}")))?;
+    );
     if let (Some(auth_key), Some(expires)) = (link.key.as_deref(), link.expires) {
-        let mut query = url.query_pairs_mut();
-        query.append_pair("key", auth_key);
-        query.append_pair("expires", &expires.to_string());
+        url.push_str(&format!(
+            "?key={}&expires={expires}",
+            url_utils::form_encode(auth_key)
+        ));
     }
-    let mut response = http_agent()
-        .get(url.as_str())
+    let mut response = crate::net::api()
+        .get(&url)
         .header("apikey", key)
         .header("Accept", "application/json")
         .call()
@@ -825,7 +819,7 @@ fn download_to_path(
             "Nexus 返回的下载地址不是 HTTPS 地址。".to_owned(),
         ));
     }
-    let mut response = download_agent()
+    let mut response = crate::net::file_download()
         .get(uri)
         .header("Accept", "application/zip,application/octet-stream,*/*")
         .header("Accept-Encoding", "identity")
@@ -931,43 +925,6 @@ fn unique_download_path(directory: &Path, file_name: &str) -> PathBuf {
         }
     }
     directory.join(format!("{stem}-{}", std::process::id()))
-}
-
-fn http_agent() -> ureq::Agent {
-    let tls = ureq::tls::TlsConfig::builder()
-        .provider(ureq::tls::TlsProvider::NativeTls)
-        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-        .build();
-    ureq::Agent::config_builder()
-        .tls_config(tls)
-        .timeout_global(Some(Duration::from_secs(25)))
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_per_read(Some(Duration::from_secs(20)))
-        .user_agent(concat!(
-            "LMM/",
-            env!("CARGO_PKG_VERSION"),
-            " (Stardew Valley mod manager)"
-        ))
-        .build()
-        .into()
-}
-
-fn download_agent() -> ureq::Agent {
-    let tls = ureq::tls::TlsConfig::builder()
-        .provider(ureq::tls::TlsProvider::NativeTls)
-        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-        .build();
-    ureq::Agent::config_builder()
-        .tls_config(tls)
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_per_read(Some(Duration::from_secs(60)))
-        .user_agent(concat!(
-            "LMM/",
-            env!("CARGO_PKG_VERSION"),
-            " (Stardew Valley mod manager)"
-        ))
-        .build()
-        .into()
 }
 
 fn api_error(action: &str, error: ureq::Error) -> String {
@@ -1114,18 +1071,6 @@ fn paint_background(ui: &Ui, rect: Rect) {
         5.0,
         Color32::from_rgba_unmultiplied(108, 92, 238, 34),
     );
-}
-
-fn status_line(ui: &mut Ui, text: &str, color: Color32) {
-    ui.horizontal(|ui| {
-        let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
-        ui.painter()
-            .circle_filled(pos2(dot_rect.left() + 4.0, dot_rect.center().y), 3.0, color);
-        ui.add(
-            Label::new(RichText::new(text).font(theme::regular(13.0)).color(color))
-                .wrap_mode(TextWrapMode::Wrap),
-        );
-    });
 }
 
 fn missing_key_notice(ui: &mut Ui, action: &mut DownloadAction, compact: bool) {
@@ -1837,7 +1782,7 @@ mod tests {
         let target = temp.0.join("mod.zip");
         let cancel = AtomicBool::new(false);
         let url = format!("http://{address}/mod.zip");
-        let mut response = download_agent()
+        let mut response = crate::net::file_download()
             .get(&url)
             .call()
             .expect("request local test file");

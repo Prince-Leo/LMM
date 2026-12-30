@@ -9,7 +9,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use url::Url;
+use crate::url_utils;
 
 const STARDEW_DOMAIN: &str = "stardewvalley";
 
@@ -24,12 +24,12 @@ pub struct NxmLink {
 impl NxmLink {
     /// 解析 `nxm://stardewvalley/mods/<mod>/files/<file>?key=...&expires=...`。
     pub fn parse(raw: &str) -> Result<Self, String> {
-        let url = Url::parse(raw.trim()).map_err(|_| "NXM 链接格式无效。".to_owned())?;
-        if !url.scheme().eq_ignore_ascii_case("nxm") {
+        let url = url_utils::parse(raw).ok_or_else(|| "NXM 链接格式无效。".to_owned())?;
+        if !url.scheme.eq_ignore_ascii_case("nxm") {
             return Err("该链接不是 nxm:// 链接。".to_owned());
         }
         let game = url
-            .host_str()
+            .host()
             .ok_or_else(|| "NXM 链接缺少游戏标识。".to_owned())?;
         if !game.eq_ignore_ascii_case(STARDEW_DOMAIN) {
             return Err(format!(
@@ -37,9 +37,10 @@ impl NxmLink {
             ));
         }
         let segments: Vec<&str> = url
-            .path_segments()
-            .map(|segments| segments.filter(|part| !part.is_empty()).collect())
-            .unwrap_or_default();
+            .path
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .collect();
         if segments.len() != 4 || segments[0] != "mods" || segments[2] != "files" {
             return Err("NXM 链接缺少模组或文件编号。".to_owned());
         }
@@ -47,9 +48,9 @@ impl NxmLink {
         let file_id = parse_positive_id(segments[3], "文件")?;
         let mut key = None;
         let mut expires = None;
-        for (name, value) in url.query_pairs() {
-            match name.as_ref() {
-                "key" if !value.trim().is_empty() => key = Some(value.into_owned()),
+        for (name, value) in url_utils::query_pairs(url.query) {
+            match name.as_str() {
+                "key" if !value.trim().is_empty() => key = Some(value),
                 "expires" => expires = value.parse::<u64>().ok().filter(|value| *value > 0),
                 _ => {}
             }
@@ -318,11 +319,12 @@ mod windows_protocol {
     use std::{env, ptr::null_mut};
 
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, REG_EXPAND_SZ, REG_SZ, RegCloseKey,
-        RegCreateKeyW, RegDeleteValueW, RegOpenKeyW, RegQueryValueExW, RegSetValueExW,
+        HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, REG_SZ, RegCloseKey, RegCreateKeyW,
+        RegDeleteValueW, RegOpenKeyW, RegSetValueExW,
     };
 
     use super::{NxmHandlerInfo, extract_executable, is_lmm_executable};
+    use crate::registry::{read_string as read_registry_string, wide};
 
     const NXM_CLASS_KEY: &str = r"Software\Classes\nxm";
     const NXM_COMMAND_KEY: &str = r"Software\Classes\nxm\shell\open\command";
@@ -396,57 +398,6 @@ mod windows_protocol {
     fn read_current_command() -> Option<String> {
         read_registry_string(HKEY_CLASSES_ROOT, CLASS_ROOT_COMMAND_KEY, None)
             .filter(|value| !value.trim().is_empty())
-    }
-
-    fn wide(value: &str) -> Vec<u16> {
-        value.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    fn read_registry_string(root: HKEY, subkey: &str, value: Option<&str>) -> Option<String> {
-        let subkey = wide(subkey);
-        let mut key: HKEY = null_mut();
-        // SAFETY: `subkey` is NUL-terminated and `key` is writable.
-        if unsafe { RegOpenKeyW(root, subkey.as_ptr(), &mut key) } != 0 {
-            return None;
-        }
-        let value_name = value.map(wide);
-        let value_ptr = value_name
-            .as_ref()
-            .map_or(null_mut(), |name| name.as_ptr() as *mut u16);
-        let mut kind = 0u32;
-        let mut size = 0u32;
-        // SAFETY: the first query receives only the type and required byte count.
-        let mut result = unsafe {
-            RegQueryValueExW(key, value_ptr, null_mut(), &mut kind, null_mut(), &mut size)
-        };
-        if result != 0 || (kind != REG_SZ && kind != REG_EXPAND_SZ) || size == 0 {
-            // SAFETY: `key` is an open registry key.
-            unsafe { RegCloseKey(key) };
-            return None;
-        }
-        let mut buffer = vec![0u16; (size as usize).div_ceil(2)];
-        // SAFETY: `buffer` has room for `size` bytes.
-        result = unsafe {
-            RegQueryValueExW(
-                key,
-                value_ptr,
-                null_mut(),
-                &mut kind,
-                buffer.as_mut_ptr().cast(),
-                &mut size,
-            )
-        };
-        // SAFETY: `key` is an open registry key.
-        unsafe { RegCloseKey(key) };
-        if result != 0 {
-            return None;
-        }
-        let used = (size as usize / 2).min(buffer.len());
-        buffer.truncate(used);
-        while buffer.last() == Some(&0) {
-            buffer.pop();
-        }
-        Some(String::from_utf16_lossy(&buffer))
     }
 
     fn write_registry_string(
@@ -565,6 +516,12 @@ mod tests {
             .expect("premium-style nxm link");
         assert_eq!(plain.key, None);
         assert_eq!(plain.expires, None);
+
+        let encoded = NxmLink::parse(
+            "NXM://STARDEWVALLEY/mods/3753/files/123?key=a%2Bb+c&expires=9999999999",
+        )
+        .expect("case-insensitive scheme and percent-encoded key");
+        assert_eq!(encoded.key.as_deref(), Some("a+b c"));
 
         for invalid in [
             "https://www.nexusmods.com/stardewvalley/mods/3753",

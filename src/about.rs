@@ -5,6 +5,7 @@ use eframe::egui::{
     ScrollArea, Sense, Shadow, Stroke, StrokeKind, TextWrapMode, Ui, UiBuilder, pos2, vec2,
 };
 
+use crate::app::status_line;
 use crate::{
     app::{pill_badge, settings_card_frame},
     browse::{link_label, small_button},
@@ -518,16 +519,4 @@ fn system_font_label() -> &'static str {
     } else {
         "系统字体（需系统自带中文字体）"
     }
-}
-
-fn status_line(ui: &mut Ui, text: &str, color: Color32) {
-    ui.horizontal(|ui| {
-        let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
-        ui.painter()
-            .circle_filled(pos2(dot_rect.left() + 4.0, dot_rect.center().y), 3.0, color);
-        ui.add(
-            Label::new(RichText::new(text).font(theme::regular(13.0)).color(color))
-                .wrap_mode(TextWrapMode::Wrap),
-        );
-    });
 }

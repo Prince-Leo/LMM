@@ -378,12 +378,18 @@ fn steam_roots() -> Vec<PathBuf> {
 
     #[cfg(target_os = "windows")]
     {
-        for (key, value) in [
-            ("HKCU\\Software\\Valve\\Steam", "SteamPath"),
-            ("HKLM\\SOFTWARE\\WOW6432Node\\Valve\\Steam", "InstallPath"),
-            ("HKLM\\SOFTWARE\\Valve\\Steam", "InstallPath"),
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+        for (root, subkey, value) in [
+            (HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+            (
+                HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\WOW6432Node\Valve\Steam",
+                "InstallPath",
+            ),
+            (HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
         ] {
-            if let Some(path) = query_registry_string(key, value) {
+            if let Some(path) = crate::registry::read_string(root, subkey, Some(value)) {
                 push_unique(&mut roots, PathBuf::from(path));
             }
         }
@@ -480,44 +486,6 @@ fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
     if !path.as_os_str().is_empty() && !paths.contains(&path) {
         paths.push(path);
     }
-}
-
-#[cfg(target_os = "windows")]
-fn query_registry_string(key: &str, value: &str) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let output = std::process::Command::new("reg")
-        .args(["query", key, "/v", value])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    parse_reg_query_output(&String::from_utf8_lossy(&output.stdout), value)
-}
-
-#[cfg(any(target_os = "windows", test))]
-fn parse_reg_query_output(output: &str, value_name: &str) -> Option<String> {
-    for line in output.lines() {
-        let line = line.trim();
-        let Some(rest) = line.strip_prefix(value_name) else {
-            continue;
-        };
-        if !rest.chars().next().is_some_and(char::is_whitespace) {
-            continue;
-        }
-        let rest = rest.trim_start();
-        let rest = rest
-            .strip_prefix("REG_SZ")
-            .or_else(|| rest.strip_prefix("REG_EXPAND_SZ"))?
-            .trim();
-        if !rest.is_empty() {
-            return Some(rest.to_owned());
-        }
-    }
-    None
 }
 
 /// 手动设置保存在当前用户的应用配置目录，不影响游戏安装目录。
@@ -739,17 +707,6 @@ mod tests {
 
         let unsafe_manifest = "\"AppState\" { \"installdir\" \"..\\\\Other\" }";
         assert_eq!(find_install_dir(unsafe_manifest), None);
-    }
-
-    #[cfg(any(target_os = "windows", test))]
-    #[test]
-    fn registry_query_output_extracts_steam_path() {
-        let output = "HKEY_CURRENT_USER\\Software\\Valve\\Steam\r\n    SteamPath    REG_SZ    d:/soft/steam\r\n\r\nEnd of search: 1 match(s) found.\r\n";
-        assert_eq!(
-            parse_reg_query_output(output, "SteamPath").as_deref(),
-            Some("d:/soft/steam")
-        );
-        assert_eq!(parse_reg_query_output(output, "InstallPath"), None);
     }
 
     #[test]

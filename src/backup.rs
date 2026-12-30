@@ -13,6 +13,7 @@ use eframe::egui::{
     vec2,
 };
 
+use crate::app::status_line;
 use crate::{
     app::{ButtonKind, action_button, pill_badge, settings_card_frame},
     browse::small_button,
@@ -612,18 +613,6 @@ fn paint_backup_background(ui: &Ui, rect: Rect) {
         5.0,
         Color32::from_rgba_unmultiplied(108, 92, 238, 34),
     );
-}
-
-fn status_line(ui: &mut Ui, text: &str, color: Color32) {
-    ui.horizontal(|ui| {
-        let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 18.0), egui::Sense::hover());
-        ui.painter()
-            .circle_filled(pos2(dot_rect.left() + 4.0, dot_rect.center().y), 3.0, color);
-        ui.add(
-            Label::new(RichText::new(text).font(theme::regular(13.0)).color(color))
-                .wrap_mode(TextWrapMode::Wrap),
-        );
-    });
 }
 
 fn selection_card(

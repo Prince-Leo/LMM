@@ -41,10 +41,25 @@ pub const DANGER: Color32 = Color32::from_rgb(190, 71, 77);
 
 const BOLD_FAMILY: &str = "LMM Bold";
 static SYSTEM_FONTS: OnceLock<(Option<FontData>, Option<FontData>)> = OnceLock::new();
+#[cfg(target_os = "windows")]
+static AUXILIARY_FONTS: OnceLock<AuxiliaryFonts> = OnceLock::new();
+
+#[cfg(target_os = "windows")]
+struct AuxiliaryFonts {
+    latin: Option<FontData>,
+    symbol: Option<FontData>,
+    mono: Option<FontData>,
+}
 
 /// 使用系统自带的中文字体，并固定使用浅色主题。
 pub fn configure(ctx: &egui::Context) {
+    // Windows 下不再内嵌 Ubuntu-Light / Hack（合计约 655 KB）：正文本来就把系统字体排在首位，
+    // 只在字体缺少个别字形时回退到系统拉丁/符号字体；非 Windows 保留原默认字体内嵌回退。
+    #[cfg(target_os = "windows")]
+    let mut fonts: FontDefinitions = FontDefinitions::empty();
+    #[cfg(not(target_os = "windows"))]
     let mut fonts = FontDefinitions::default();
+
     let (regular_font, bold_font) = system_fonts();
     let has_regular = regular_font.is_some();
     if let Some(regular_font) = regular_font.clone() {
@@ -57,6 +72,46 @@ pub fn configure(ctx: &egui::Context) {
             .or_default()
             .insert(0, "system-cjk".to_owned());
     }
+
+    #[cfg(target_os = "windows")]
+    {
+        let auxiliary = auxiliary_fonts();
+        let mut proportional = fonts
+            .families
+            .remove(&FontFamily::Proportional)
+            .unwrap_or_default();
+        let mut mono_family = Vec::new();
+        for (key, font, primary_mono) in [
+            ("system-latin", &auxiliary.latin, false),
+            ("system-symbol", &auxiliary.symbol, false),
+            ("system-mono", &auxiliary.mono, true),
+        ] {
+            if let Some(font) = font {
+                fonts
+                    .font_data
+                    .insert(key.to_owned(), Arc::new(font.clone()));
+                if !primary_mono {
+                    proportional.push(key.to_owned());
+                }
+                if primary_mono {
+                    mono_family.push(key.to_owned());
+                }
+            }
+        }
+        if has_regular {
+            mono_family.push("system-cjk".to_owned());
+        }
+        for name in &proportional {
+            if !mono_family.contains(name) {
+                mono_family.push(name.clone());
+            }
+        }
+        fonts
+            .families
+            .insert(FontFamily::Proportional, proportional);
+        fonts.families.insert(FontFamily::Monospace, mono_family);
+    }
+
     let fallback = fonts
         .families
         .get(&FontFamily::Proportional)
@@ -161,6 +216,34 @@ fn system_fonts() -> &'static (Option<FontData>, Option<FontData>) {
             (regular, bold)
         };
         (load_font(&regular), load_font(&bold))
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn auxiliary_fonts() -> &'static AuxiliaryFonts {
+    AUXILIARY_FONTS.get_or_init(|| {
+        let root = env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let fonts = root.join("Fonts");
+        let load = |names: &[&str]| {
+            load_font(
+                &names
+                    .iter()
+                    .map(|name| fonts.join(name))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        AuxiliaryFonts {
+            latin: load(&["segoeui.ttf", "arial.ttf"]),
+            symbol: load(&["seguisym.ttf", "segoeui.ttf", "arial.ttf"]),
+            mono: load(&[
+                "consola.ttf",
+                "CascadiaMono.ttf",
+                "lucon.ttf",
+                "segoeui.ttf",
+            ]),
+        }
     })
 }
 

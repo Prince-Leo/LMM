@@ -63,7 +63,17 @@ pub fn spawn_smapi_installer() -> Receiver<InstallerEvent> {
 
 /// 在用户文档文件夹创建 `LMManager`，并清理上次异常退出遗留的临时下载目录。
 pub fn initialize_manager_directory() {
+    // 建目录保持同步以便紧随其后的旧配置迁移立即可用；过期临时文件清理放到后台线程。
     let _ = config::ensure_manager_dir();
+    if let Ok(handle) = std::thread::Builder::new()
+        .name("lmm-installer-cleanup".to_owned())
+        .spawn(cleanup_stale_installer_dirs)
+    {
+        drop(handle);
+    }
+}
+
+fn cleanup_stale_installer_dirs() {
     cleanup_older_than(&staging_root(), STALE_INSTALLER_AGE);
     #[cfg(target_os = "windows")]
     {
@@ -127,13 +137,15 @@ fn send_progress(sender: &Sender<InstallerEvent>, progress: InstallerProgress) -
 }
 
 fn resolve_latest_download() -> Result<InstallerDownload, String> {
-    let agent = http_agent(Duration::from_secs(30));
+    let agent = crate::net::installer_page();
     let mut response = agent
         .get(OFFICIAL_DOWNLOAD_PAGE)
         .call()
         .map_err(|error| format!("无法访问 SMAPI 官网：{error}"))?;
     let html = response
         .body_mut()
+        .with_config()
+        .limit(4 * 1024 * 1024)
         .read_to_string()
         .map_err(|error| format!("读取 SMAPI 官网页面失败：{error}"))?;
     parse_installer_download(&html)
@@ -166,25 +178,6 @@ fn parse_installer_download(html: &str) -> Option<InstallerDownload> {
         });
     }
     None
-}
-
-fn http_agent(global_timeout: Duration) -> ureq::Agent {
-    let tls = ureq::tls::TlsConfig::builder()
-        .provider(ureq::tls::TlsProvider::NativeTls)
-        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-        .build();
-    ureq::Agent::config_builder()
-        .tls_config(tls)
-        .timeout_global(Some(global_timeout))
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_per_read(Some(Duration::from_secs(60)))
-        .user_agent(concat!(
-            "LMM/",
-            env!("CARGO_PKG_VERSION"),
-            " (Stardew Valley mod manager)"
-        ))
-        .build()
-        .into()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -384,7 +377,7 @@ fn download_archive(
     download: &InstallerDownload,
     destination: &Path,
 ) -> Result<(), String> {
-    let agent = http_agent(Duration::from_secs(300));
+    let agent = crate::net::installer_package();
     let mut response = agent
         .get(&download.url)
         .call()

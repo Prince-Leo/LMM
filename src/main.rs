@@ -11,9 +11,13 @@ mod icons;
 mod installer;
 mod localize;
 mod mods;
+mod net;
 mod nxm;
+#[cfg(target_os = "windows")]
+mod registry;
 mod stardew;
 mod theme;
+mod url_utils;
 
 use app::LmmApp;
 use eframe::egui;

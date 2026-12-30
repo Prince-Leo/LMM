@@ -18,6 +18,7 @@ use eframe::egui::{
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::app::{clamped_text, status_line};
 use crate::{
     app::{ButtonKind, action_button, action_button_size, pill_badge, settings_card_frame},
     browse::{
@@ -481,11 +482,7 @@ impl ModLibrary {
                 size,
             });
         }
-        archives.sort_by(|left, right| {
-            left.file_name
-                .to_lowercase()
-                .cmp(&right.file_name.to_lowercase())
-        });
+        archives.sort_by_cached_key(|archive| archive.file_name.to_lowercase());
         Ok(archives)
     }
 
@@ -880,15 +877,14 @@ impl ModLibrary {
 
         package.enabled = true;
         package.deployed_mods_dir = Some(mods_dir.to_string_lossy().into_owned());
-        let mut new_store = self.store.clone();
-        new_store.packages[index] = package;
-        if let Err(error) = self.save_store(&new_store) {
+        let previous = std::mem::replace(&mut self.store.packages[index], package);
+        if let Err(error) = self.save_store(&self.store) {
+            self.store.packages[index] = previous;
             for link in created.iter().rev() {
                 let _ = remove_directory_link(link);
             }
             return Err(format!("保存模组开关状态失败，已撤销本次部署：{error}"));
         }
-        self.store = new_store;
         Ok(())
     }
 
@@ -949,9 +945,9 @@ impl ModLibrary {
         let mut new_package = package;
         new_package.enabled = false;
         new_package.deployed_mods_dir = None;
-        let mut new_store = self.store.clone();
-        new_store.packages[index] = new_package;
-        if let Err(error) = self.save_store(&new_store) {
+        let previous = std::mem::replace(&mut self.store.packages[index], new_package);
+        if let Err(error) = self.save_store(&self.store) {
+            self.store.packages[index] = previous;
             let mut rollback_failed = false;
             for (target, source) in &removals {
                 if create_directory_link(source, target).is_err() {
@@ -967,7 +963,6 @@ impl ModLibrary {
                 "保存模组开关状态失败，已恢复本次解除的目录联接：{error}"
             ));
         }
-        self.store = new_store;
         Ok(())
     }
 
@@ -1930,6 +1925,11 @@ fn discover_components_in(
 }
 
 fn find_manifest_file(directory: &Path) -> Result<Option<PathBuf>, String> {
+    // 标准文件名直接命中，省去每次遍历目录；非标准大小写再走 read_dir 兼容回退。
+    let direct = directory.join(MANIFEST_FILE);
+    if direct.is_file() {
+        return Ok(Some(direct));
+    }
     let entries = fs::read_dir(directory)
         .map_err(|error| format!("无法读取 {}：{error}", directory.display()))?;
     for entry in entries.flatten() {
@@ -2282,6 +2282,14 @@ fn remove_directory_link(_link: &Path) -> Result<(), String> {
     Err("当前系统不支持移除目录联接。".to_owned())
 }
 
+#[cfg(any(windows, test))]
+fn utf16_eq_ignore_ascii_case(units: &[u16], ascii: &str) -> bool {
+    units.len() == ascii.len()
+        && units.iter().zip(ascii.bytes()).all(|(&unit, byte)| {
+            unit <= u16::from(u8::MAX) && (unit as u8).eq_ignore_ascii_case(&byte)
+        })
+}
+
 #[cfg(windows)]
 fn game_process_running() -> bool {
     use windows_sys::Win32::{
@@ -2292,7 +2300,7 @@ fn game_process_running() -> bool {
         },
     };
 
-    let targets = ["stardew valley.exe", "stardewmoddingapi.exe"];
+    const TARGETS: [&str; 2] = ["stardew valley.exe", "stardewmoddingapi.exe"];
     // SAFETY: passing zero for the process id takes a snapshot of all processes.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
@@ -2310,8 +2318,10 @@ fn game_process_running() -> bool {
             .iter()
             .position(|unit| *unit == 0)
             .unwrap_or(entry.szExeFile.len());
-        let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_lowercase();
-        if targets.contains(&name.as_str()) {
+        if TARGETS
+            .iter()
+            .any(|target| utf16_eq_ignore_ascii_case(&entry.szExeFile[..end], target))
+        {
             // SAFETY: the snapshot handle is valid and closed exactly once.
             unsafe { CloseHandle(snapshot) };
             return true;
@@ -2482,9 +2492,19 @@ impl ModCoverCache {
     }
 
     fn evict_one(&mut self) {
-        while let Some(oldest) = self.order.pop_front() {
-            if self.entries.remove(&oldest).is_some() {
+        // 跳过仍在下载/解码的条目，避免丢弃 receiver 后后台线程白做功。
+        let count = self.order.len();
+        for _ in 0..count {
+            let Some(oldest) = self.order.pop_front() else {
                 break;
+            };
+            match self.entries.get(&oldest) {
+                None => {}
+                Some(ModCoverEntry::Loading(_)) => self.order.push_back(oldest),
+                Some(_) => {
+                    self.entries.remove(&oldest);
+                    break;
+                }
             }
         }
     }
@@ -2900,8 +2920,8 @@ impl ModManager {
 
     /// 下载页的“待导入的下载”区域。导入结果与提示只属于下载页。
     pub fn show_pending_imports(&mut self, ui: &mut Ui, compact: bool) {
+        // 调用方在同一帧先调用 has_pending_imports() 完成扫描，这里直接复用候选列表。
         self.ensure_loaded();
-        self.refresh_candidates();
         if let Some((notice, color)) = &self.pending_notice {
             status_line(ui, notice, *color);
             ui.add_space(10.0);
@@ -2919,8 +2939,11 @@ impl ModManager {
         }
         let mut action = ModAction::None;
         candidates_section(ui, &self.candidates, compact, &mut action);
-        match action {
-            ModAction::Import(path) => self.import_paths(&[path], false),
+        let imported = match action {
+            ModAction::Import(path) => {
+                self.import_paths(&[path], false);
+                true
+            }
             ModAction::ImportAll => {
                 let paths: Vec<PathBuf> = self
                     .candidates
@@ -2928,10 +2951,13 @@ impl ModManager {
                     .map(|candidate| candidate.path.clone())
                     .collect();
                 self.import_paths(&paths, true);
+                true
             }
-            _ => {}
+            _ => false,
+        };
+        if imported {
+            self.refresh_candidates();
         }
-        self.refresh_candidates();
     }
 
     /// 有待导入压缩包时下载页会把导入区放到更靠上的位置。
@@ -2942,6 +2968,14 @@ impl ModManager {
     }
 
     fn handle_action(&mut self, action: ModAction, game_dir: &Path, key: Option<&str>) {
+        // 只有会改变模组库或压缩包状态的 action 才需要重新扫描下载目录。
+        let refresh_pending = matches!(
+            action,
+            ModAction::Import(_)
+                | ModAction::ImportAll
+                | ModAction::ImportLocal
+                | ModAction::Remove(_)
+        );
         match action {
             ModAction::None => {}
             ModAction::Import(path) => self.import_paths(&[path], false),
@@ -3055,7 +3089,9 @@ impl ModManager {
                 self.open_folder_or_notice(Some(game_dir.join("Mods")), "游戏 Mods 文件夹不存在。");
             }
         }
-        self.refresh_candidates();
+        if refresh_pending {
+            self.refresh_candidates();
+        }
     }
 
     fn open_folder_or_notice(&mut self, folder: Option<PathBuf>, missing_message: &str) {
@@ -3530,18 +3566,6 @@ fn build_mod_update_report(
         }
     }
     report
-}
-
-fn status_line(ui: &mut Ui, text: &str, color: Color32) {
-    ui.horizontal(|ui| {
-        let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
-        ui.painter()
-            .circle_filled(pos2(dot_rect.left() + 4.0, dot_rect.center().y), 3.0, color);
-        ui.add(
-            Label::new(RichText::new(text).font(theme::regular(13.0)).color(color))
-                .wrap_mode(TextWrapMode::Wrap),
-        );
-    });
 }
 
 fn error_card(ui: &mut Ui, error: &str, compact: bool) {
@@ -4436,29 +4460,6 @@ fn draw_package_cover(ui: &mut Ui, cover_rect: Rect, cover: CoverState<'_>) {
             );
         }
     }
-}
-
-fn clamped_text(ui: &mut Ui, text: &str, font: egui::FontId, color: Color32, max_rows: usize) {
-    if text.is_empty() {
-        return;
-    }
-    let mut job = egui::text::LayoutJob::single_section(
-        text.to_owned(),
-        egui::text::TextFormat {
-            font_id: font,
-            color,
-            ..Default::default()
-        },
-    );
-    job.wrap = egui::text::TextWrapping {
-        max_width: ui.available_width(),
-        max_rows,
-        break_anywhere: false,
-        overflow_character: Some('…'),
-    };
-    let galley = ui.painter().layout_job(job);
-    let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
-    ui.painter().galley(rect.min, galley, color);
 }
 
 #[derive(Clone, Copy)]
@@ -6617,6 +6618,17 @@ mod tests {
             );
         }
         assert!(package_matches_search(&package, &mod_search_terms("   ")));
+    }
+
+    #[test]
+    fn process_name_matching_is_case_insensitive_and_allocation_free() {
+        let name: Vec<u16> = "StardewModdingAPI.exe".encode_utf16().collect();
+        assert!(utf16_eq_ignore_ascii_case(&name, "stardewmoddingapi.exe"));
+        assert!(!utf16_eq_ignore_ascii_case(&name, "stardew valley.exe"));
+        assert!(!utf16_eq_ignore_ascii_case(
+            &name[..5],
+            "stardewmoddingapi.exe"
+        ));
     }
 
     #[test]

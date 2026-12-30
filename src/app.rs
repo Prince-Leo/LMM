@@ -1686,8 +1686,8 @@ impl LmmApp {
         self.poll_smapi_change(&ctx);
         self.localization.pump(&ctx);
         self.backup.pump(&ctx, &mut self.mods);
-        let saved_key = self.nexus_key.saved_key().map(str::to_owned);
-        if self.downloads.pump(&ctx, saved_key.as_deref()) {
+        let saved_key = self.nexus_key.saved_key();
+        if self.downloads.pump(&ctx, saved_key) {
             self.current = Page::Download;
             ctx.request_repaint();
         }
@@ -1735,19 +1735,16 @@ impl LmmApp {
                         }
                     }
                     Page::Tour => {
-                        let key = self.nexus_key.saved_key().map(str::to_owned);
-                        if self.browse.show(ui, rect, key.as_deref()) {
+                        let key = self.nexus_key.saved_key();
+                        if self.browse.show(ui, rect, key) {
                             self.current = Page::Settings;
                             ui.ctx().request_repaint();
                         }
                     }
                     Page::Settings => self.settings(ui, rect),
                     Page::Download => {
-                        let key = self.nexus_key.saved_key().map(str::to_owned);
-                        if self
-                            .downloads
-                            .show(ui, rect, key.as_deref(), &mut self.mods)
-                        {
+                        let key = self.nexus_key.saved_key();
+                        if self.downloads.show(ui, rect, key, &mut self.mods) {
                             self.current = Page::Settings;
                             ui.ctx().request_repaint();
                         }
@@ -1764,6 +1761,11 @@ impl eframe::App for LmmApp {
         self.show_ui(ui);
     }
 
+    fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {
+        // eframe 关闭 `links` 后由系统默认浏览器统一处理链接，避免携带 webbrowser/url/ICU。
+        crate::url_utils::open_from_output(&mut output.platform_output.commands);
+    }
+
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         theme::CONTENT_BG.to_normalized_gamma_f32()
     }
@@ -1778,7 +1780,7 @@ fn home_card_rect(content: Rect) -> Rect {
     Rect::from_center_size(content.center(), vec2(width, height))
 }
 
-fn status_line(ui: &mut Ui, text: &str, color: Color32) {
+pub(crate) fn status_line(ui: &mut Ui, text: &str, color: Color32) {
     ui.horizontal(|ui| {
         let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
         ui.painter()
@@ -1788,6 +1790,35 @@ fn status_line(ui: &mut Ui, text: &str, color: Color32) {
                 .wrap_mode(TextWrapMode::Wrap),
         );
     });
+}
+
+pub(crate) fn clamped_text(
+    ui: &mut Ui,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    max_rows: usize,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::text::TextFormat {
+            font_id: font,
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: ui.available_width(),
+        max_rows,
+        break_anywhere: false,
+        overflow_character: Some('…'),
+    };
+    let galley = ui.painter().layout_job(job);
+    let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    ui.painter().galley(rect.min, galley, color);
 }
 
 fn config_check_row(ui: &mut Ui, label: &str, ready: bool, value: &str) {

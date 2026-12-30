@@ -6,7 +6,6 @@ use std::{
     time::Duration,
 };
 
-use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::{
     self, Align, Align2, Color32, ColorImage, ComboBox, CornerRadius, CursorIcon, FontId, Frame,
     Id, Key, Label, Layout, Margin, OpenUrl, Pos2, Rect, RichText, ScrollArea, Sense, Shadow,
@@ -16,6 +15,7 @@ use eframe::egui::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::app::{clamped_text, status_line};
 use crate::{
     app::{ButtonKind, action_button, pill_badge, settings_card_frame},
     config, icons, theme,
@@ -858,12 +858,8 @@ impl BrowseState {
     }
 
     fn prefetch_covers(&mut self, ctx: &egui::Context) {
-        let urls: Vec<String> = self
-            .mods
-            .iter()
-            .filter_map(|module| module.cover_url().map(str::to_owned))
-            .collect();
-        self.covers.prefetch(ctx, &urls);
+        self.covers
+            .prefetch(ctx, self.mods.iter().filter_map(NexusMod::cover_url));
     }
 
     fn handle_result(&mut self, result: BrowseResult) {
@@ -1050,7 +1046,7 @@ impl CoverCache {
         }
     }
 
-    fn prefetch(&mut self, ctx: &egui::Context, urls: &[String]) {
+    fn prefetch<'a>(&mut self, ctx: &egui::Context, urls: impl Iterator<Item = &'a str>) {
         let mut active = self
             .entries
             .values()
@@ -1067,14 +1063,15 @@ impl CoverCache {
             if self.entries.len() >= COVER_CACHE_CAPACITY {
                 self.evict_one();
             }
-            let url_for_thread = url.clone();
+            let url_for_thread = url.to_owned();
+            let url_key = url.to_owned();
             let (sender, receiver) = mpsc::channel();
             std::thread::spawn(move || {
                 let _ = sender.send(fetch_cover_image(&url_for_thread));
             });
             self.entries
-                .insert(url.clone(), CoverEntry::Loading(receiver));
-            self.order.push_back(url.clone());
+                .insert(url_key.clone(), CoverEntry::Loading(receiver));
+            self.order.push_back(url_key);
             active += 1;
             spawned = true;
         }
@@ -1099,9 +1096,19 @@ impl CoverCache {
     }
 
     fn evict_one(&mut self) {
-        while let Some(oldest) = self.order.pop_front() {
-            if self.entries.remove(&oldest).is_some() {
+        // 跳过仍在下载/解码的条目，避免丢弃 receiver 后后台线程白做功。
+        let count = self.order.len();
+        for _ in 0..count {
+            let Some(oldest) = self.order.pop_front() else {
                 break;
+            };
+            match self.entries.get(&oldest) {
+                None => {}
+                Some(CoverEntry::Loading(_)) => self.order.push_back(oldest),
+                Some(_) => {
+                    self.entries.remove(&oldest);
+                    break;
+                }
             }
         }
     }
@@ -1215,6 +1222,7 @@ impl NexusKeySettings {
             });
 
             ui.add_space(if compact { 12.0 } else { 14.0 });
+            let mut has_input = false;
             Frame::new()
                 .fill(if focused {
                     theme::CARD_BG
@@ -1254,10 +1262,11 @@ impl NexusKeySettings {
                         self.error = None;
                         self.notice = None;
                     }
+                    has_input = !clean_key(&self.input).is_empty();
                     let enter_pressed = ui.input(|input| input.key_pressed(Key::Enter));
                     if enter_pressed
                         && (response.has_focus() || response.lost_focus())
-                        && !clean_key(&self.input).is_empty()
+                        && has_input
                         && !self.loading
                         && self.task.is_none()
                     {
@@ -1292,8 +1301,7 @@ impl NexusKeySettings {
             }
 
             ui.add_space(if compact { 12.0 } else { 14.0 });
-            let save_enabled =
-                !clean_key(&self.input).is_empty() && !loading && self.task.is_none();
+            let save_enabled = has_input && !loading && self.task.is_none();
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), 42.0),
                 Layout::right_to_left(Align::Center),
@@ -1472,25 +1480,6 @@ fn clear_key_at(path: &Path) -> Result<(), String> {
     }
 }
 
-fn http_agent() -> ureq::Agent {
-    let tls = ureq::tls::TlsConfig::builder()
-        .provider(ureq::tls::TlsProvider::NativeTls)
-        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-        .build();
-    ureq::Agent::config_builder()
-        .tls_config(tls)
-        .timeout_global(Some(Duration::from_secs(25)))
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_per_read(Some(Duration::from_secs(20)))
-        .user_agent(concat!(
-            "LMM/",
-            env!("CARGO_PKG_VERSION"),
-            " (Stardew Valley mod manager)"
-        ))
-        .build()
-        .into()
-}
-
 fn classify_api_error(error: ureq::Error) -> Failure {
     match error {
         ureq::Error::StatusCode(401) => Failure {
@@ -1517,7 +1506,7 @@ fn classify_api_error(error: ureq::Error) -> Failure {
 }
 
 fn validate_api_key(key: &str) -> Result<NexusAccount, Failure> {
-    let mut response = http_agent()
+    let mut response = crate::net::api()
         .get(&format!("{API_BASE}/users/validate.json"))
         .header("apikey", key)
         .header("Accept", "application/json")
@@ -1525,6 +1514,8 @@ fn validate_api_key(key: &str) -> Result<NexusAccount, Failure> {
         .map_err(classify_api_error)?;
     let body = response
         .body_mut()
+        .with_config()
+        .limit(4 * 1024 * 1024)
         .read_to_string()
         .map_err(|error| Failure {
             message: format!("读取 Nexus Mods 验证结果失败：{error}"),
@@ -1538,7 +1529,7 @@ fn validate_api_key(key: &str) -> Result<NexusAccount, Failure> {
 
 fn fetch_categories(key: &str) -> Result<Vec<ModCategory>, Failure> {
     let url = format!("{API_BASE}/games/{STARDEW_DOMAIN}.json");
-    let mut response = http_agent()
+    let mut response = crate::net::api()
         .get(&url)
         .header("apikey", key)
         .header("Accept", "application/json")
@@ -1564,7 +1555,7 @@ fn fetch_mods(request: &BrowseRequest, key: &str) -> Result<ModPage, Failure> {
         message: format!("构建 Nexus Mods 搜索请求失败：{error}"),
         authentication: false,
     })?;
-    let mut response = http_agent()
+    let mut response = crate::net::api()
         .post(GRAPHQL_URL)
         .header("apikey", key)
         .header("Accept", "application/json")
@@ -1610,7 +1601,7 @@ fn fetch_nexus_mod_versions_at(
                 authentication: false,
             }
         })?;
-    let mut response = http_agent()
+    let mut response = crate::net::api()
         .post(url)
         .header("apikey", key)
         .header("Accept", "application/json")
@@ -1886,7 +1877,7 @@ fn fetch_cover_image(url: &str) -> Result<ColorImage, String> {
     if !is_trusted_cover_url(url) {
         return Err("封面地址不在允许的 Nexus Mods 图片域名内。".to_owned());
     }
-    let mut response = http_agent()
+    let mut response = crate::net::api()
         .get(url)
         .header("Accept", "image/webp,image/png,image/jpeg,image/*;q=0.8")
         .call()
@@ -1911,7 +1902,7 @@ struct NexusModCoverResponse {
 /// 按 Nexus 模组尾号读取封面地址并解码。管理页用它异步补充本地模组包的封面。
 pub(crate) fn fetch_nexus_mod_cover(mod_id: u64, key: &str) -> Result<ColorImage, String> {
     let url = format!("{API_BASE}/games/{STARDEW_DOMAIN}/mods/{mod_id}.json");
-    let mut response = http_agent()
+    let mut response = crate::net::api()
         .get(&url)
         .header("apikey", key)
         .header("Accept", "application/json")
@@ -2032,18 +2023,6 @@ fn short_date(value: Option<&str>) -> Option<String> {
         ));
     }
     Some(date.to_owned())
-}
-
-fn status_line(ui: &mut Ui, text: &str, color: Color32) {
-    ui.horizontal(|ui| {
-        let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
-        ui.painter()
-            .circle_filled(pos2(dot_rect.left() + 4.0, dot_rect.center().y), 3.0, color);
-        ui.add(
-            Label::new(RichText::new(text).font(theme::regular(13.0)).color(color))
-                .wrap_mode(TextWrapMode::Wrap),
-        );
-    });
 }
 
 pub(crate) fn link_label(ui: &mut Ui, text: &str, color: Color32) -> bool {
@@ -2308,29 +2287,6 @@ fn style_combo_button(ui: &mut Ui) {
     widgets.open.fg_stroke = Stroke::new(1.5, theme::ACCENT);
     widgets.open.corner_radius = radius;
     widgets.open.expansion = 0.0;
-}
-
-fn clamped_text(ui: &mut Ui, text: &str, font: FontId, color: Color32, max_rows: usize) {
-    if text.is_empty() {
-        return;
-    }
-    let mut job = LayoutJob::single_section(
-        text.to_owned(),
-        TextFormat {
-            font_id: font,
-            color,
-            ..Default::default()
-        },
-    );
-    job.wrap = TextWrapping {
-        max_width: ui.available_width(),
-        max_rows,
-        break_anywhere: false,
-        overflow_character: Some('…'),
-    };
-    let galley = ui.painter().layout_job(job);
-    let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
-    ui.painter().galley(rect.min, galley, color);
 }
 
 fn download_button_id(module_id: u64) -> Id {
@@ -2774,7 +2730,11 @@ fn mod_card(ui: &mut Ui, module: &NexusMod, cover: CoverState<'_>, width: f32, h
             Sense::click(),
         )
         .on_hover_cursor(CursorIcon::PointingHand);
-    let response = response.on_hover_text(card_tooltip(module));
+    let response = if response.hovered() {
+        response.on_hover_text(card_tooltip(module))
+    } else {
+        response
+    };
     if response.clicked() {
         ui.ctx().open_url(OpenUrl::new_tab(module.url()));
     }

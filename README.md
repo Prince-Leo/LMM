@@ -12,7 +12,7 @@
 
 ## 下载与安装
 
-从 [GitHub Releases](https://github.com/Prince-Leo/LMM/releases/latest) 下载最新的 Windows x64 便携包，解压后运行 `LMM.exe`。
+当前版本：**v1.0.1**。从 [GitHub Releases](https://github.com/Prince-Leo/LMM/releases/latest) 下载 `LMM-Windows-x64-v1.0.1.zip`，解压后运行 `LMM.exe`；可用同页的 `SHA256SUMS.txt` 核对压缩包哈希。
 
 - 系统要求：Windows 10 / 11（64 位）与可用的 OpenGL 图形驱动。
 - 无需安装 Rust、.NET、额外运行库或字体。

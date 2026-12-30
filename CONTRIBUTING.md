@@ -27,4 +27,5 @@ cargo test
 - 新功能或缺陷修复应尽量补充自动化测试。
 - 不要提交 `target/`、`dist/`、`LMManager/`、Nexus API Key、AI API Key 或本机配置。
 - 界面和功能变化请同步更新 README 与预览图。
+- 发布版本统一在 `Cargo.toml` 的 `version` 修改（应用界面、User-Agent 与 Windows 文件版本均读取 `CARGO_PKG_VERSION`），并同步 README、`SECURITY.md` 与预览图中的版本字样。
 - 贡献内容按 MIT License 授权。

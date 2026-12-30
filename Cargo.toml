@@ -1,6 +1,6 @@
 [package]
 name = "lmm"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.95"
 description = "LMM - 用 Rust 编写的星露谷物语模组管理器"
